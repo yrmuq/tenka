@@ -23,7 +23,8 @@ jobs:
   queue:
     if: >-
       (github.event_name != 'pull_request_target' ||
-       github.event.pull_request.user.login == 'dependabot[bot]') &&
+       github.event.pull_request.user.login == 'dependabot[bot]' ||
+       github.event.pull_request.user.login == 'github-actions[bot]') &&
       (github.event_name != 'workflow_run' ||
        (github.event.workflow_run.head_branch == 'main' &&
         github.event.workflow_run.conclusion == 'success'))
@@ -38,13 +39,14 @@ jobs:
           base=$(gh api "repos/$GH_REPO/git/ref/heads/deps" --jq .object.sha)
           runs=$(gh api --paginate "repos/$GH_REPO/actions/workflows/dependabot-checks.yml/runs?event=workflow_dispatch&branch=main&per_page=100" --jq '.workflow_runs[].display_title')
           prs=$(gh api --paginate "repos/$GH_REPO/pulls?state=open&base=deps&per_page=100" | jq -r '
-            .[] | select(.user.login == "dependabot[bot]" and .draft == false and
-                         .head.repo.full_name == .base.repo.full_name and (.head.ref | startswith("dependabot/")))
+            .[] | select(.draft == false and .head.repo.full_name == .base.repo.full_name and
+              ((.user.login == "dependabot[bot]" and (.head.ref | startswith("dependabot/"))) or
+               (.user.login == "github-actions[bot]" and (.head.ref | test("^tenka-ci/(pins|security)-")))))
             | [.number, .head.sha] | @tsv
           ')
           while IFS=$'\t' read -r number head; do
             [[ -n "$number" ]] || continue
-            title="Dependabot #$number $head $base"
+            title="Dependency PR #$number $head $base"
             if grep -Fxq "$title" <<< "$runs"; then continue; fi
             gh workflow run dependabot-checks.yml --ref main \
               -f number="$number" -f head="$head" -f base="$base"

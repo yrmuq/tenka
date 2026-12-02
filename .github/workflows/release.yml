@@ -17,8 +17,10 @@ jobs:
     timeout-minutes: 75
     env:
       GH_TOKEN: ${{ github.token }}
+    outputs:
+      version: ${{ steps.prepare.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Prepare version
@@ -39,5 +41,14 @@ jobs:
           bash packaging/release.sh sync dev
           gh workflow run dev.yml --ref dev
       - name: Sync main into deps
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        if: ${{ !cancelled() }}
         run: bash packaging/release.sh sync deps
+
+  channel:
+    needs: release
+    if: needs.release.outputs.version != ''
+    uses: ./.github/workflows/pages.yml
+    permissions:
+      contents: read
+      id-token: write
+      pages: write

@@ -23,6 +23,9 @@ chmod +x "$appdir/appimagetool"
 binary="$app_root/usr/bin/tenka"
 notices="$app_root/usr/share/doc/tenka"
 install -D target/release/tenka "$binary"
+for catalog in English Russian; do
+    install -D -m 644 "languages/$catalog.ini" "$app_root/usr/share/tenka/languages/$catalog.ini"
+done
 install -D -m 644 LICENSE "$notices/LICENSE"
 cargo metadata --locked --offline --format-version 1 --filter-platform x86_64-unknown-linux-gnu |
     python3 packaging/collect-notices.py > "$notices/THIRD_PARTY_NOTICES"
@@ -43,11 +46,13 @@ ln -s usr/bin/tenka "$app_root/AppRun"
 
 asset=Tenka-x86_64.AppImage
 update="gh-releases-zsync|yrmuq|tenka|latest|$asset.zsync"
+prerelease_update="zsync|https://yrmuq.github.io/tenka/prerelease/$asset.zsync"
 files=("$asset")
 options=()
 case "${TENKA_CHANNEL:-dev}" in
     stable) options=(-u "$update"); files+=("$asset.zsync") ;;
-    dev|deps) ;;
+    deps) options=(-u "$prerelease_update"); files+=("$asset.zsync") ;;
+    dev) ;;
     *) printf 'Unknown AppImage channel: %s\n' "$TENKA_CHANNEL" >&2; exit 1 ;;
 esac
 export ARCH=x86_64
@@ -55,14 +60,14 @@ cd "$appdir"
 "$appdir/appimagetool" --appimage-extract-and-run --runtime-file "$appdir/runtime" \
     "${options[@]}" "$app_root" "$asset"
 
-if [[ "${TENKA_CHANNEL:-dev}" == stable ]]; then
+if [[ "${TENKA_CHANNEL:-dev}" != dev ]]; then
     test -s "$asset.zsync"
-    grep -aqF "$update" "$asset"
+    [[ $("$PWD/$asset" --appimage-updateinformation) == "${options[1]}" ]]
     grep -aqxF "Filename: $asset" "$asset.zsync"
     grep -aqxF "Length: $(stat --format=%s "$asset")" "$asset.zsync"
     grep -aqxF "SHA-1: $(sha1sum "$asset" | cut -d' ' -f1)" "$asset.zsync"
-elif [[ -e "$asset.zsync" ]] || grep -aqF "$update" "$asset"; then
-    echo 'A non-stable AppImage contains stable update metadata.' >&2
+elif [[ -e "$asset.zsync" || -n $("$PWD/$asset" --appimage-updateinformation) ]]; then
+    echo '[E201] A dev AppImage contains update metadata.' >&2
     exit 1
 fi
 sha256sum "${files[@]}" > SHA256SUMS

@@ -19,7 +19,7 @@ runs:
         rustup toolchain install stable --profile minimal --component clippy,rustfmt
         rustup default stable
         echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
-    - uses: actions/cache@v6
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       if: inputs.cache == 'true'
       with:
         path: |
@@ -32,6 +32,7 @@ runs:
     - name: Verify workspace
       shell: bash
       run: |
+        PYTHONDONTWRITEBYTECODE=1 python3 packaging/test-release-policy.py
         cargo fmt --all --check
         cargo clippy --workspace --all-targets --locked -- -D warnings
         cargo test --workspace --locked

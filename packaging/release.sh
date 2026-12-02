@@ -2,13 +2,24 @@
 set -euo pipefail
 
 asset=Tenka-x86_64.AppImage
+source_sha=${TENKA_SOURCE_SHA:-${GITHUB_SHA:-}}
 
 fetch() {
     git fetch origin --tags '+refs/heads/*:refs/remotes/origin/*'
 }
 
+verify_release_scan() {
+    local dev_sha=$1
+    gh api "repos/$GITHUB_REPOSITORY/actions/workflows/dev.yml/runs?head_sha=$dev_sha&event=workflow_dispatch&branch=dev&per_page=50" |
+        jq -e --arg sha "$dev_sha" '
+            [.workflow_runs[] | select(.head_sha == $sha and .display_title == ("Pre-release Trivy " + $sha))]
+            | sort_by(.created_at) | last
+            | .conclusion == "success" and (.updated_at | fromdateiso8601) >= (now - 86400)
+        '
+}
+
 prepare() {
-    local channel=$1 current major minor patch version tag release_commit candidate
+    local channel=$1 requested=${2:-} current major minor version tag release_commit
     fetch
     if [[ "$channel" == stable ]]; then
         local parents
@@ -22,39 +33,24 @@ prepare() {
             echo 'Merge and test the pending deps changes in dev before publishing.' >&2
             return 1
         fi
-    elif [[ -z $(git log --format=%H --no-merges origin/main..HEAD) ]]; then
-        echo 'No dependency changes to publish.'
-        return
-    elif ! git merge-base --is-ancestor origin/main HEAD; then
-        echo 'Sync deps with main before publishing.' >&2
-        return 1
+        verify_release_scan "${parents[2]}"
     fi
 
-    current=$(git show "$GITHUB_SHA:VERSION")
+    current=$(git show "$source_sha:VERSION")
     [[ "$current" =~ ^[0-9]+\.[0-9]+\.0$ ]]
-    IFS=. read -r major minor patch <<< "$current"
+    IFS=. read -r major minor _ <<< "$current"
     if [[ "$channel" == stable ]]; then
         version="$major.$((minor + 1)).0"
     else
-        while IFS= read -r candidate; do
-            [[ "$candidate" =~ ^v[0-9]+\.[0-9]+\.[1-9][0-9]*$ ]] || continue
-            [[ $(git rev-parse "refs/tags/$candidate^{commit}^") == "$GITHUB_SHA" ]] || continue
-            if [[ $(gh release view "$candidate" --json isDraft --jq .isDraft 2>/dev/null || true) == false ]]; then
-                echo 'This dependency commit already has a verified prerelease.'
-                return
-            fi
-            version=${candidate#v}
-            break
-        done < <(git tag --list "v$major.$minor.*" --sort=-version:refname)
-        patch=$(git tag --list "v$major.$minor.*" | awk -F. '$3 ~ /^[0-9]+$/ && $3 > n {n=$3} END {print n+1}')
-        version=${version:-"$major.$minor.$patch"}
+        [[ "$requested" =~ ^[0-9]+\.[0-9]+\.[1-9][0-9]*$ && "$requested" == "$major.$minor."* ]]
+        version=$requested
     fi
     tag="v$version"
-    git checkout --detach "$GITHUB_SHA"
+    git checkout --detach "$source_sha"
     python3 packaging/set-version.py "$current" "$version"
     if git rev-parse --verify --quiet "refs/tags/$tag^{commit}" >/dev/null; then
         release_commit=$(git rev-parse "refs/tags/$tag^{commit}")
-        [[ $(git rev-parse "$release_commit^") == "$GITHUB_SHA" ]]
+        [[ $(git rev-parse "$release_commit^") == "$source_sha" ]]
         git diff --exit-code "$release_commit" -- VERSION Cargo.toml Cargo.lock
     fi
     printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
@@ -62,20 +58,23 @@ prepare() {
 
 publish() {
     local channel=$1 version=$2 tag="v$2" release_commit state verification
-    local files=("$asset" SHA256SUMS)
+    local files=("$asset" "$asset.zsync" SHA256SUMS)
     local flags=(--prerelease) draft_flags=(--prerelease)
     if [[ "$channel" == stable ]]; then
-        files+=("$asset.zsync")
         flags=(--latest)
         draft_flags=()
     fi
     (cd dist && sha256sum --check SHA256SUMS)
     fetch
     if release_commit=$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}"); then
-        [[ $(git rev-parse "$release_commit^") == "$GITHUB_SHA" ]]
+        [[ $(git rev-parse "$release_commit^") == "$source_sha" ]]
         git diff --exit-code "$release_commit" -- VERSION Cargo.toml Cargo.lock
     else
-        [[ $(git rev-parse "origin/${GITHUB_REF_NAME}") == "$GITHUB_SHA" ]]
+        if [[ "$channel" == stable ]]; then
+            [[ $(git rev-parse origin/main) == "$source_sha" ]]
+        else
+            [[ $(git rev-parse "refs/tags/tenka-prerelease/$TENKA_CUTOFF/$tag^{commit}") == "$source_sha" ]]
+        fi
         git add VERSION Cargo.toml Cargo.lock
         git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
             commit -m "Release $tag"
@@ -111,13 +110,14 @@ publish() {
         gh release view "$tag" --json isDraft,isPrerelease,tagName,assets |
             jq -e --arg tag "$tag" --arg channel "$channel" '
                 (.isDraft == false) and .tagName == $tag and .isPrerelease == ($channel == "deps") and
-                (([.assets[].name] | sort) == (if $channel == "stable"
-                    then ["SHA256SUMS", "Tenka-x86_64.AppImage", "Tenka-x86_64.AppImage.zsync"]
-                    else ["SHA256SUMS", "Tenka-x86_64.AppImage"] end))
+                (([.assets[].name] | sort) == ["SHA256SUMS", "Tenka-x86_64.AppImage", "Tenka-x86_64.AppImage.zsync"])
             '
     )
     if [[ "$channel" == stable ]]; then
         [[ $(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name) == "$tag" ]]
+    else
+        local published="refs/tags/tenka-prerelease-published/$TENKA_CUTOFF/$tag"
+        git push origin "$release_commit:$published"
     fi
 }
 
@@ -149,7 +149,7 @@ sync_branch() {
 }
 
 case "$1" in
-    prepare) prepare "$2" ;;
+    prepare) prepare "$2" "${3:-}" ;;
     publish) publish "$2" "$3" ;;
     sync) sync_branch "$2" ;;
     *) echo "Unknown release command: $1" >&2; exit 1 ;;

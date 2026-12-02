@@ -1,7 +1,22 @@
-use std::{collections::HashMap, env};
+use std::{borrow::Cow, collections::HashMap, env, fs, sync::OnceLock};
 
 const ENGLISH: &str = include_str!("../../../languages/English.ini");
 const RUSSIAN: &str = include_str!("../../../languages/Russian.ini");
+static INSTALLED_ENGLISH: OnceLock<Cow<'static, str>> = OnceLock::new();
+static INSTALLED_RUSSIAN: OnceLock<Cow<'static, str>> = OnceLock::new();
+
+fn resource(name: &str, fallback: &'static str) -> Cow<'static, str> {
+    let installed = env::current_exe().ok().and_then(|executable| {
+        let directory = executable.parent()?.parent()?.join("share/tenka/languages");
+        let directory = directory.canonicalize().ok()?;
+        let file = directory.join(name).canonicalize().ok()?;
+        if file.parent()? != directory.as_path() {
+            return None;
+        }
+        fs::read_to_string(file).ok()
+    });
+    installed.map_or(Cow::Borrowed(fallback), Cow::Owned)
+}
 
 pub struct Catalog(HashMap<u16, &'static str>);
 
@@ -10,15 +25,19 @@ impl Catalog {
         let mut english: HashMap<u16, _> = entries(ENGLISH)
             .map(|(id, original, _)| (id, original))
             .collect();
-        if choice == "ru" || choice == "system" && system_language() == "ru" {
-            for (id, original, translation) in entries(RUSSIAN) {
-                // The catalog has no interpolated entries.
-                if !translation.is_empty()
-                    && !translation.contains(['{', '}'])
-                    && english.get(&id) == Some(&original)
-                {
-                    english.insert(id, translation);
-                }
+        let installed = INSTALLED_ENGLISH.get_or_init(|| resource("English.ini", ENGLISH));
+        let selected = if choice == "ru" || choice == "system" && system_language() == "ru" {
+            INSTALLED_RUSSIAN.get_or_init(|| resource("Russian.ini", RUSSIAN))
+        } else {
+            installed
+        };
+        for (id, original, translation) in entries(selected) {
+            // Catalog labels are plain strings.
+            if !translation.is_empty()
+                && !translation.contains(['{', '}'])
+                && english.get(&id) == Some(&original)
+            {
+                english.insert(id, translation);
             }
         }
         Self(english)
