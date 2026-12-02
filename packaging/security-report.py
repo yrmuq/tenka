@@ -9,6 +9,7 @@ from urllib.request import Request, urlopen
 
 
 VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:[-+][0-9A-Za-z.+-]+)?"
+ADVISORY_LINK = re.compile(r"/(?:advisories|advisory|cve)/(GHSA-[0-9a-z-]+|RUSTSEC-\d{4}-\d+|CVE-\d{4}-\d+)(?:\.html)?$")
 PLATFORM = "x86_64 Linux"
 
 
@@ -64,8 +65,12 @@ def classify(raw, metadata, released=is_released):
             supplied = item.get("FixedVersion") or ""
             fixes = sorted({v for v in fixed_versions(supplied) if released(package, v)}) if applicable and registry else []
             severity = item.get("Severity") or "UNKNOWN"
+            primary = ADVISORY_LINK.search(item.get("PrimaryURL") or "")
+            also = set(item.get("VendorIDs") or ())
+            if primary:
+                also.add(primary[1])
             findings.append({
-                "advisory": advisory, "aliases": item.get("VendorIDs") or [],
+                "advisory": advisory, "aliases": sorted(also),
                 "package": package, "installed": installed, "suggested": supplied, "fixes": fixes,
                 "severity": severity, "platform": PLATFORM if applicable else "Outside the Linux target",
                 "target": result["Target"], "blocks": severity in {"HIGH", "CRITICAL"} and bool(fixes),

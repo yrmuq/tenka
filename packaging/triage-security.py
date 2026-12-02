@@ -121,8 +121,9 @@ def verify(report, pr):
     records = pr_marker(pr)
     if not records and pr["head"]["ref"].startswith("tenka-ci/security-"):
         raise ValueError("[E211] The security PR has no verifiable advisory")
+    findings = section(report, "findings")
     for item in records:
-        for row in section(report, "findings"):
+        for row in findings:
             if row["package"] == item["package"] and item["advisory"] in aliases(row):
                 raise ValueError(f"[E212] {item['advisory']} remains in {item['package']} {row['installed']}")
 
@@ -136,8 +137,8 @@ def repo_file(repo, ref, filename="Cargo.lock"):
 
 def source_branch(pr, repo):
     return (
-        pr["head"]["repo"]["full_name"] == repo
-        and pr["user"]["login"] == "dependabot[bot]"
+        (pr.get("user") or {}).get("login") == "dependabot[bot]"
+        and (pr["head"].get("repo") or {}).get("full_name") == repo
         and pr["head"]["ref"].startswith("dependabot/")
     )
 
@@ -252,7 +253,8 @@ def triage(report, checkout):
     for (name, installed), rows in grouped.items():
         if not CRATE.fullmatch(name) or not VERSION.fullmatch(installed) or (name, installed) not in versions:
             raise ValueError("[E217] An update candidate does not match the Rust lockfile")
-        if any((name, installed) not in lock for lock in proposed) or any(
+        fixes = {fix for row in rows for fix in row["fixes"]}
+        if any((name, installed) not in lock and any((name, fix) in lock for fix in fixes) for lock in proposed) or any(
             item["package"] == name and any(item["advisory"] in aliases(row) for row in rows)
             for item in covered
         ):
@@ -260,7 +262,7 @@ def triage(report, checkout):
         branch = f"tenka-ci/security-{name}-{installed.replace('+', '-')}-{sha[:12]}"
         if any(pr["head"]["ref"] == branch for pr in prs):
             continue
-        candidates = sorted({fix for row in rows for fix in row["fixes"] if version(fix) > version(installed)}, key=version)
+        candidates = sorted((fix for fix in fixes if version(fix) > version(installed)), key=version)
         cargo_env = {key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
         for patch in candidates:
             update = ["cargo", "update", "--package", f"{name}@{installed}", "--precise", patch]

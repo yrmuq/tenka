@@ -155,3 +155,6 @@ jobs:
             gh api --method DELETE "repos/$GH_REPO/git/refs/heads/$branch"
           fi
           gh workflow run dependabot-queue.yml --ref main
+          if jq -e '(.body // "") | contains("<!-- tenka-security: ")' <<< "$details" >/dev/null; then
+            gh workflow run security.yml --ref main
+          fi

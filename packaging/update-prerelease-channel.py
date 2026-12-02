@@ -48,13 +48,19 @@ def main():
         image = Path(folder) / APPIMAGE
         with image.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        with image.open("rb") as stream:
+            zsync_digest = hashlib.file_digest(stream, "sha1").hexdigest()
         checksums = (Path(folder) / "SHA256SUMS").read_text().splitlines()
         if f"{digest}  {APPIMAGE}" not in checksums or asset["digest"] != f"sha256:{digest}":
             raise ValueError("Channel source failed the published SHA-256 checks")
         result = output / f"{APPIMAGE}.zsync"
-        subprocess.run(["zsyncmake", "-u", url, "-o", str(result), str(image)], check=True)
+        subprocess.run(["zsyncmake", "-u", url, "-o", str(result), APPIMAGE], cwd=folder, check=True)
         header = result.read_bytes().split(b"\n\n", 1)[0].splitlines()
-        if f"URL: {url}".encode() not in header or f"Filename: {APPIMAGE}".encode() not in header:
+        expected = (
+            f"URL: {url}", f"Filename: {APPIMAGE}",
+            f"Length: {image.stat().st_size}", f"SHA-1: {zsync_digest}",
+        )
+        if any(value.encode() not in header for value in expected):
             raise ValueError("The generated channel metadata points to another asset")
     print(f"Prerelease update channel will now serve {tag}.")
 
