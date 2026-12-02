@@ -7,6 +7,7 @@ on:
 permissions:
   contents: write
   actions: write
+  pull-requests: write
 
 concurrency:
   group: tenka-publication
@@ -18,16 +19,29 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: deps
+          path: deps-source
       - name: Update verified packaging downloads
+        working-directory: deps-source
         run: |
-          python3 packaging/update-appimage-pins.py
-          if git diff --quiet -- packaging/appimage-pins.env; then exit 0; fi
-          git add packaging/appimage-pins.env
+          set -euo pipefail
+          python3 ../packaging/update-appimage-pins.py
+          if git diff --quiet -- packaging/appimage-pins.env packaging/trivy-pins.env; then exit 0; fi
+          base=$(git rev-parse HEAD)
+          branch="tenka-ci/pins-$base"
+          if gh pr list --base deps --head "$branch" --state open --json number --jq 'length > 0' | grep -qx true; then
+            gh workflow run dependabot-queue.yml --ref main
+            exit 0
+          fi
+          git add packaging/appimage-pins.env packaging/trivy-pins.env
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-              commit -m 'Update AppImage packaging tools'
-          git push origin HEAD:refs/heads/deps
+              commit -m 'Update verified AppImage and Trivy tools'
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --base deps --head "$branch" --title 'Update verified AppImage and Trivy tools' \
+            --body 'Update release pins and SHA-256 digests from their official repositories.'
           gh workflow run dependabot-queue.yml --ref main
-          gh workflow run deps.yml --ref deps

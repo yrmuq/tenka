@@ -164,7 +164,7 @@ impl Tenka {
     fn new(context: &eframe::CreationContext<'_>) -> Self {
         let read = |key| context.storage.and_then(|storage| storage.get_string(key));
         let language = read("language")
-            .filter(|value| value == "en")
+            .filter(|value| matches!(value.as_str(), "en" | "ru"))
             .unwrap_or_else(|| "system".into());
         let theme = parse_theme(read("theme").as_deref());
         let format = read("output_format");
@@ -277,17 +277,17 @@ impl Tenka {
                             self.system_theme.apply(ui.ctx(), self.theme);
                         }
 
-                        let language = if self.language == "en" {
-                            "English"
-                        } else {
-                            self.label(5)
+                        let language = match self.language.as_str() {
+                            "en" => "English",
+                            "ru" => "Русский",
+                            _ => self.label(5),
                         };
                         let language_label = format!("{} · {language}", self.label(3));
                         if icons::globe(ui, &language_label).clicked() {
-                            self.language = if self.language == "en" {
-                                "system"
-                            } else {
-                                "en"
+                            self.language = match self.language.as_str() {
+                                "en" => "ru",
+                                "ru" => "system",
+                                _ => "en",
                             }
                             .into();
                             self.catalog = Catalog::new(&self.language);

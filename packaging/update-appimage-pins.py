@@ -32,3 +32,16 @@ for key, repository, asset_name, tag_pattern in (
             values[f"{key}_SHA"] = digest.removeprefix("sha256:")
 
 pins.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
+
+trivy = Path("packaging/trivy-pins.env")
+old = dict(line.split("=", 1) for line in trivy.read_text().splitlines())
+release = json.loads(subprocess.check_output(["gh", "api", "repos/aquasecurity/trivy/releases/latest"]))
+tag = release["tag_name"].removeprefix("v")
+if re.fullmatch(r"\d+\.\d+\.\d+", tag) and version(tag) > version(old["TRIVY_VERSION"]):
+    assets = [
+        asset["digest"].removeprefix("sha256:") for asset in release["assets"]
+        if asset["name"] == f"trivy_{tag}_Linux-64bit.tar.gz"
+        and re.fullmatch(r"sha256:[0-9a-f]{64}", asset.get("digest") or "")
+    ]
+    if len(assets) == 1:
+        trivy.write_text(f"TRIVY_VERSION={tag}\nTRIVY_SHA256={assets[0]}\n")

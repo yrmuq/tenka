@@ -20,7 +20,8 @@
 - `crates/tenka-gui/src/window_icon.rs` provides desktop icon metadata for standalone AppImages on Wayland.
 - `crates/tenka-gui/src/icons.rs` draws the language, appearance, and comparison buttons.
 - `crates/tenka-gui/src/file_drop.rs` reads dropped file paths from egui for both windows.
-- `packaging/` builds the AppImage with its X11 keyboard libraries and stable update metadata. The shared build action tests the workspace and starts the AppImage on X11 and Wayland.
+- `packaging/` builds the AppImage, bundles language catalogs and X11 libraries, and prepares channel-specific update metadata. The shared build action tests the workspace and starts the AppImage on X11 and Wayland.
 - `.github/workflows/dev.yml` updates the development draft. `.github/workflows/release.yml` publishes stable AppImages and syncs the version to dev.
-- `.github/dependabot.yml` and the deps and pins workflows group updates on deps and publish verified dependency prereleases.
-- The Dependabot queue and checks workflows test the current PR merge snapshot before merging it into deps and removing the bot branch.
+- `.github/dependabot.yml` and the pins workflow create dependency PRs. The queue and checks workflows build and scan the exact merge snapshot before integrating it into deps.
+- The security workflow and Trivy action scan source dependencies and route verified fixes to dependency PRs. The dev workflow also runs exact-SHA release scans.
+- The deps workflow reads the Friday cutoff from repository activity and publishes verified prereleases. The Pages workflow maintains the prerelease update channel.

@@ -15,7 +15,7 @@
 Tenka is a Linux desktop image converter for JPEG XL and WebP. It uses an egui interface on Wayland and X11 and a separate Rust library to choose compression settings based on file size and visual similarity.
 
 <p align="center">
-  <img src="assets/screenshot.webp" alt="Tenka" width="59%">
+  <img src="assets/screenshot.webp" alt="screenshot" width="59%">
 </p>
 
 ---
@@ -54,7 +54,7 @@ On Wayland, use **+** to import images. The main window also lets you import fol
 | Select the information icon in **File** or **Output** | View the preview and file properties. Expand **EXIF data** to inspect the tags. |
 | Double-click an image preview in its details | Open the file in the default image viewer. |
 | Select **Tools → Compare** | Drop files into the comparison window or select **+**. Press **Mode** to switch between a shared split view and separate side-by-side images. Scroll to zoom at the pointer and drag with the left mouse button to pan together. |
-| Select the globe | Toggle between the system language and English. |
+| Select the globe | Cycle through System, English, and Russian. |
 | Select the T-shirt | Cycle through system appearance, light, and dark. The shirt shows an **A** in system mode. |
 | Select the information icon in the header | Open About to see the installed version, project links, and components. **Check for updates** checks for a newer stable release on GitHub. |
 
@@ -75,15 +75,20 @@ The footer estimates the time remaining from the latest ten completed files, usi
 | AppImage | ✅ | ❌ |
 | Flatpak | ❌ | ❌ |
 
+| Format | Native Wayland | Native X11 |
+| --- | --- | --- |
+| AppImage | ✅ | ✅ |
+| Flatpak | ❌ | ❌ |
+
 ### Release scheme
 
-Stable versions follow `X.Y.0`. Versions `X.Y.Z` with `Z > 0` are automatic dependency prereleases. See the [latest stable release](https://github.com/yrmuq/tenka/releases/latest) or the [full release list](https://github.com/yrmuq/tenka/releases).
+Stable versions follow `X.Y.0`. Versions `X.Y.Z` with `Z > 0` are automatic dependency prereleases, published on Fridays at 20:00 Moscow time when the dependency branch has new commits. See the [latest stable release](https://github.com/yrmuq/tenka/releases/latest) or the [full release list](https://github.com/yrmuq/tenka/releases).
 
 ### AppImage
 
 Download the x86_64 `.AppImage` from the [stable download page](https://github.com/yrmuq/tenka/releases/latest) or try an [AppImage development build](https://github.com/yrmuq/tenka/actions/workflows/dev.yml). AppImages built from this branch use Ubuntu 24.04 LTS and bundle the XKB libraries for X11. File dialogs use the Linux desktop portal.
 
-[Gear Lever](https://flathub.org/apps/it.mijorus.gearlever) can install and integrate the stable AppImage and apply supported updates. Import the `.AppImage` in Gear Lever. The stable AppImage embeds update metadata, and its companion `.zsync` enables delta updates for compatible tools.
+[Gear Lever](https://flathub.org/apps/it.mijorus.gearlever) can install and integrate the AppImage and apply supported updates. Import only the `.AppImage`. Its embedded update metadata points to `.zsync` data. Stable installations receive newer stable versions. Prerelease installations follow the highest published version and switch to stable when that version is a stable release.
 
 ### Flatpak
 
