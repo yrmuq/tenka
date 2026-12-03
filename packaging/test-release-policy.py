@@ -82,15 +82,20 @@ class ReleasePolicy(unittest.TestCase):
             {"Type": "cargo", "Class": "lang-pkgs", "Target": target, "Vulnerabilities": [item]}
             for target in ("Cargo.lock", "other/Cargo.lock")
         ]}
-        active = {"id": advisory, "paths": ["Cargo.lock"], "statement": "Test active scope", "expired_at": "2099-01-01"}
-        expired = {**active, "expired_at": "2000-01-01"}
-        absent = {**active, "paths": ["absent/Cargo.lock"]}
-
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory)
             (report / "trivy.json").write_text(json.dumps(raw))
             waiver = report / ".trivyignore.yaml"
-            waiver.write_text(json.dumps({"vulnerabilities": [active, expired, absent]}))
+            waiver.write_text("vulnerabilities:\n" + "".join(
+                f"  - id: {advisory}\n"
+                f"    paths: [{path}]\n"
+                f"    statement: Test scoped waiver\n"
+                f"    expired_at: {date}\n"
+                for path, date in (
+                    ("Cargo.lock", "2099-01-01"), ("Cargo.lock", "2000-01-01"),
+                    ("absent/Cargo.lock", "2099-01-01"),
+                )
+            ))
             matches = security.waiver_matches(report, waiver)
         self.assertEqual([keys for _, keys in matches], [
             {("Cargo.lock", advisory, "demo", "1.0.0")}, set(), set(),

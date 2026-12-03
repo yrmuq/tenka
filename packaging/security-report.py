@@ -119,8 +119,13 @@ def waiver_matches(report, waiver_file):
         baseline = convert("/dev/null")
         matches = []
         # Evaluate entries individually so overlapping scopes don't appear obsolete.
-        for entry in entries:
-            config.write_text(json.dumps({"vulnerabilities": [entry]}))
+        for index, entry in enumerate(entries):
+            # Preserve YAML timestamp tags when isolating a date-only value.
+            with config.open("w") as stream:
+                subprocess.run(
+                    ["yq", "-o=yaml", f'{{"vulnerabilities": [.vulnerabilities[{index}]]}}', waiver_file],
+                    stdout=stream, check=True,
+                )
             matches.append((entry, baseline - convert(config)))
         return matches
 
