@@ -9,13 +9,16 @@ fetch() {
 }
 
 verify_release_scan() {
-    local dev_sha=$1
-    gh api "repos/$GITHUB_REPOSITORY/actions/workflows/dev.yml/runs?head_sha=$dev_sha&event=workflow_dispatch&branch=dev&per_page=50" |
-        jq -e --arg sha "$dev_sha" '
-            [.workflow_runs[] | select(.head_sha == $sha and .display_title == ("Pre-release Trivy " + $sha))]
-            | sort_by(.created_at) | last
-            | .conclusion == "success" and (.updated_at | fromdateiso8601) >= (now - 86400)
-        '
+    local dev_sha=$1 scans bridge
+    local query="head_sha=$dev_sha&event=workflow_dispatch&branch=dev&per_page=50"
+    scans=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/trivy.yml/runs?$query")
+    # The first migration run uses the dev.yml dispatch already registered on main.
+    bridge=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/dev.yml/runs?$query")
+    jq -se --arg sha "$dev_sha" '
+        [.[].workflow_runs[] | select(.head_sha == $sha and .display_title == ("Pre-release Trivy " + $sha))]
+        | sort_by(.created_at, .id) | last
+        | .conclusion == "success" and (.updated_at | fromdateiso8601) >= (now - 86400)
+    ' <<< "$scans"$'\n'"$bridge"
 }
 
 prepare() {

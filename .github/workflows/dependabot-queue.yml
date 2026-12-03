@@ -41,7 +41,7 @@ jobs:
           prs=$(gh api --paginate "repos/$GH_REPO/pulls?state=open&base=deps&per_page=100" | jq -r '
             .[] | select(.draft == false and .head.repo.full_name == .base.repo.full_name and
               ((.user.login == "dependabot[bot]" and (.head.ref | startswith("dependabot/"))) or
-               (.user.login == "github-actions[bot]" and (.head.ref | test("^tenka-ci/(pins|security)-")))))
+               (.user.login == "github-actions[bot]" and (.head.ref | test("^tenka-ci/(pins|security|waivers)-")))))
             | [.number, .head.sha] | @tsv
           ')
           while IFS=$'\t' read -r number head; do

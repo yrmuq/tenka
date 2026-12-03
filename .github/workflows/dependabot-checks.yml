@@ -46,7 +46,7 @@ jobs:
             --arg repo "$GH_REPO" --arg head "$HEAD_SHA" '
               .state == "open" and .draft == false and .head.repo.full_name == $repo and
               ((.user.login == "dependabot[bot]" and (.head.ref | startswith("dependabot/"))) or
-               (.user.login == "github-actions[bot]" and (.head.ref | test("^tenka-ci/(pins|security)-")))) and
+               (.user.login == "github-actions[bot]" and (.head.ref | test("^tenka-ci/(pins|security|waivers)-")))) and
               .head.sha == $head and .base.ref == "deps"
             ' <<< "$request"
           printf 'metadata=%s\n' "$(jq -c '{body, head: {ref: .head.ref}}' <<< "$request")" >> "$GITHUB_OUTPUT"
@@ -73,45 +73,14 @@ jobs:
 
   scan:
     needs: check
-    runs-on: ubuntu-24.04
     permissions:
       contents: read
-    env:
-      PR_HEAD: ${{ inputs.head }}
-      DEPS_HEAD: ${{ inputs.base }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.head }}
-          fetch-depth: 0
-          persist-credentials: false
-          path: proposed
-      - name: Scan the tested merge snapshot
-        working-directory: proposed
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$PR_HEAD"
-          git switch --detach "$DEPS_HEAD"
-          git -c user.name=Tenka -c user.email=ci@localhost merge --no-ff --no-commit "$PR_HEAD"
-      - uses: ./.github/actions/trivy
-        with:
-          source: proposed
-          report: ${{ runner.temp }}/trivy-report
-      - name: Require this PR's security fixes
-        env:
-          METADATA: ${{ needs.check.outputs.metadata }}
-        run: |
-          printf '%s\n' "$METADATA" > "$RUNNER_TEMP/dependency-pr.json"
-          python3 packaging/triage-security.py verify "$RUNNER_TEMP/trivy-report" "$RUNNER_TEMP/dependency-pr.json"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
-        with:
-          name: dependency-trivy-${{ inputs.head }}
-          path: ${{ runner.temp }}/trivy-report
-          if-no-files-found: warn
+    uses: ./.github/workflows/trivy.yml
+    with:
+      source_sha: ${{ inputs.head }}
+      base_sha: ${{ inputs.base }}
+      pr_metadata: ${{ needs.check.outputs.metadata }}
+      artifact_name: dependency-trivy-${{ inputs.head }}
 
   merge:
     needs: [check, scan]
@@ -140,7 +109,7 @@ jobs:
           if [[ "$base" != "$BASE_SHA" ]] || ! jq -e --arg repo "$GH_REPO" --arg head "$HEAD_SHA" '
             .state == "open" and .draft == false and .head.repo.full_name == $repo and
             ((.user.login == "dependabot[bot]" and (.head.ref | startswith("dependabot/"))) or
-             (.user.login == "github-actions[bot]" and (.head.ref | test("^tenka-ci/(pins|security)-")))) and
+             (.user.login == "github-actions[bot]" and (.head.ref | test("^tenka-ci/(pins|security|waivers)-")))) and
             .head.sha == $head and .base.ref == "deps"
           ' <<< "$details" >/dev/null; then
             echo "PR #$PR changed after testing or cannot be merged. Leaving it open."
@@ -156,5 +125,5 @@ jobs:
           fi
           gh workflow run dependabot-queue.yml --ref main
           if jq -e '(.body // "") | contains("<!-- tenka-security: ")' <<< "$details" >/dev/null; then
-            gh workflow run security.yml --ref main
+            gh workflow run trivy-scheduled.yml --ref main
           fi

@@ -1,0 +1,125 @@
+name: Trivy
+run-name: ${{ inputs.release_scan && format('Pre-release Trivy {0}', inputs.expected_sha) || format('Trivy {0}', github.sha) }}
+on:
+  pull_request:
+    branches: [main, dev, deps]
+  workflow_dispatch:
+    inputs:
+      release_scan:
+        description: Require a passing pre-release scan of dev
+        type: boolean
+        default: false
+      expected_sha:
+        description: Exact SHA requested for a pre-release scan
+        type: string
+  workflow_call:
+    inputs:
+      source_sha:
+        type: string
+        required: true
+      expected_sha:
+        type: string
+      base_sha:
+        type: string
+      release_scan:
+        type: boolean
+        default: false
+      pr_metadata:
+        type: string
+      artifact_name:
+        type: string
+      cleanup_waivers:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Validate scan request
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          RELEASE_SCAN: ${{ inputs.release_scan }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$RELEASE_SCAN" == true ]]; then
+            [[ "$GITHUB_REF" == refs/heads/dev && "$SOURCE_SHA" == "$EXPECTED_SHA" && -z "$BASE_SHA" ]]
+          fi
+      - name: Check out scan tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out source snapshot
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          path: scan-source
+          fetch-depth: ${{ inputs.base_sha != '' && '0' || '1' }}
+          persist-credentials: false
+      - name: Verify the snapshot and merge the candidate
+        working-directory: scan-source
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          if [[ -n "$BASE_SHA" ]]; then
+            git switch --detach "$BASE_SHA"
+            git -c user.name=Tenka -c user.email=ci@localhost merge --no-ff --no-commit "$SOURCE_SHA"
+          fi
+      - name: Prepare the report directory
+        env:
+          SCAN_REPORT: ${{ runner.temp }}/trivy-report
+        run: mkdir -p "$SCAN_REPORT"
+      - name: Scan source dependencies against a fresh database
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IGNOREFILE: /dev/null
+        with:
+          scan-type: fs
+          scan-ref: scan-source
+          output: ${{ runner.temp }}/trivy-report/trivy.json
+          format: json
+          scanners: vuln
+          list-all-pkgs: "true"
+          exit-code: "0"
+          cache: "false"
+          cache-dir: ${{ runner.temp }}/trivy-cache
+          timeout: 12m
+      - name: Report Linux dependency findings
+        env:
+          SCAN_SOURCE: scan-source
+          SCAN_REPORT: ${{ runner.temp }}/trivy-report
+          CLEANUP_WAIVERS: ${{ inputs.cleanup_waivers }}
+        run: bash packaging/scan-security.sh
+      - name: Test native scoped waivers
+        if: inputs.release_scan
+        run: |
+          command -v trivy
+          command -v yq
+          python3 packaging/test-release-policy.py
+      - name: Require this PR's security fixes
+        if: inputs.pr_metadata != ''
+        env:
+          METADATA: ${{ inputs.pr_metadata }}
+        run: |
+          printf '%s\n' "$METADATA" > "$RUNNER_TEMP/dependency-pr.json"
+          python3 packaging/triage-security.py verify "$RUNNER_TEMP/trivy-report" "$RUNNER_TEMP/dependency-pr.json"
+      - name: Require applicable HIGH and CRITICAL fixes before release
+        if: inputs.release_scan
+        run: jq -e 'all(.[]; .blocks == false or .waived == true)' "$RUNNER_TEMP/trivy-report/findings.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ inputs.artifact_name || format('{0}trivy-{1}', inputs.release_scan && 'release-' || '', inputs.source_sha || github.sha) }}
+          path: ${{ runner.temp }}/trivy-report
+          if-no-files-found: error

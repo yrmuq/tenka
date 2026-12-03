@@ -38,27 +38,12 @@ jobs:
   scan:
     needs: plan
     if: needs.plan.outputs.source != '' && needs.plan.outputs.published == 'false' && github.event_name == 'schedule'
-    runs-on: ubuntu-24.04
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.plan.outputs.source }}
-          persist-credentials: false
-          path: prerelease-source
-      - uses: ./.github/actions/trivy
-        with:
-          source: prerelease-source
-          report: ${{ runner.temp }}/trivy-report
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: prerelease-trivy-${{ needs.plan.outputs.source }}
-          path: ${{ runner.temp }}/trivy-report
-          if-no-files-found: error
+    uses: ./.github/workflows/trivy.yml
+    with:
+      source_sha: ${{ needs.plan.outputs.source }}
+      artifact_name: prerelease-trivy-${{ needs.plan.outputs.source }}
 
   build:
     needs: [plan, scan]

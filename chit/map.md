@@ -23,5 +23,5 @@
 - `packaging/` builds the AppImage, bundles language catalogs and X11 libraries, and prepares channel-specific update metadata. The shared build action tests the workspace and starts the AppImage on X11 and Wayland.
 - `.github/workflows/dev.yml` updates the development draft. `.github/workflows/release.yml` publishes stable AppImages and syncs the version to dev.
 - `.github/dependabot.yml` and the pins workflow create dependency PRs. The queue and checks workflows build and scan the exact merge snapshot before integrating it into deps.
-- The security workflow and Trivy action scan source dependencies and route verified fixes to dependency PRs. The dev workflow also runs exact-SHA release scans.
+- `trivy.yml` runs read-only PR, manual and exact-SHA pre-release scans using the official Trivy Action. `trivy-scheduled.yml` scans deps weekly and routes verified fixes and obsolete waiver removals through dependency PRs.
 - The deps workflow reads the Friday cutoff from repository activity and publishes verified prereleases. The Pages workflow maintains the prerelease update channel.

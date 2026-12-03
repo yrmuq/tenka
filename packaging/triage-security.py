@@ -218,6 +218,16 @@ def route_dependabot(repo, prs, versions, findings):
                 if ref == pr["head"]["sha"]:
                     command("gh", "api", "--method", "DELETE", f"repos/{repo}/git/refs/heads/{branch}")
                 continue
+            remaining = [(package, installed, item["advisory"])
+                         for (name, condition), item in zip(affected, records)
+                         for package, installed in versions
+                         if package == name and in_range(installed, condition)]
+            if remaining and all(
+                any(row["package"] == package and row["installed"] == installed
+                    and advisory in aliases(row) and row.get("waived", False) for row in findings)
+                for package, installed, advisory in remaining
+            ):
+                continue
             if intended_files(repo, pr, {item["package"] for item in records}):
                 command("gh", "api", "--method", "PATCH", f"repos/{repo}/pulls/{number}",
                         "-f", "base=deps", "-f", f"body={body}\n\n{marker(records)}")
@@ -225,6 +235,43 @@ def route_dependabot(repo, prs, versions, findings):
             else:
                 print(f"Dependabot PR #{number} needs replacement fixes tracked from the deps scan.")
     return active
+
+
+def remove_obsolete_waivers(report, checkout, repo, sha, prs):
+    obsolete = section(report, "obsolete-waivers")
+    if not obsolete:
+        return
+    path = ".trivyignore.yaml"
+    branch = f"tenka-ci/waivers-{sha[:12]}"
+    if any(pr["head"]["ref"] == branch for pr in prs):
+        return
+    if not (checkout / path).is_file() or (checkout / path).is_symlink():
+        raise ValueError("The scanned waiver file is missing or is not a regular file")
+    entries = json.loads(command("yq", "-o=json", ".vulnerabilities", path, cwd=checkout))
+    if not isinstance(obsolete, list) or not isinstance(entries, list) or any(
+        type(index) is not int or not 0 <= index < len(entries) for index in obsolete
+    ):
+        raise ValueError("The scan returned invalid waiver indices")
+    for index in sorted(set(obsolete), reverse=True):
+        command("yq", "-i", f"del(.vulnerabilities[{index}])", path, cwd=checkout)
+    remaining = json.loads(command("yq", "-o=json", ".vulnerabilities", path, cwd=checkout))
+    if remaining != [entry for index, entry in enumerate(entries) if index not in obsolete]:
+        raise ValueError("The cleanup changed more than the obsolete waiver entries")
+    if api(f"repos/{repo}/git/ref/heads/deps")["object"]["sha"] != sha:
+        raise ValueError("[E216] deps changed after the scan")
+    command("git", "add", "--", path, cwd=checkout)
+    command(
+        "git", "-c", "user.name=github-actions[bot]", "-c",
+        "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+        "commit", "-m", "Remove obsolete Trivy waivers", cwd=checkout,
+    )
+    command("git", "push", "origin", f"HEAD:refs/heads/{branch}", cwd=checkout)
+    command(
+        "gh", "pr", "create", "--repo", repo, "--base", "deps", "--head", branch,
+        "--title", "Remove obsolete Trivy waivers",
+        "--body", f"Trivy found {len(set(obsolete))} expired or unmatched waivers on `{sha}`.",
+    )
+    command("git", "switch", "--detach", sha, cwd=checkout)
 
 
 def triage(report, checkout):
@@ -241,6 +288,7 @@ def triage(report, checkout):
     findings = section(report, "findings")
     versions = lock_versions((checkout / "Cargo.lock").read_text())
     prs = all_rows(f"repos/{repo}/pulls?state=open&per_page=100")
+    remove_obsolete_waivers(report, checkout, repo, sha, prs)
     covered = route_dependabot(repo, prs, versions, findings)
     proposed = [
         lock_versions(repo_file(repo, pr["head"]["sha"]))
@@ -248,7 +296,7 @@ def triage(report, checkout):
     ]
     grouped = {}
     for row in findings:
-        if row["fixes"]:
+        if row["fixes"] and not row.get("waived", False):
             grouped.setdefault((row["package"], row["installed"]), []).append(row)
     for (name, installed), rows in grouped.items():
         if not CRATE.fullmatch(name) or not VERSION.fullmatch(installed) or (name, installed) not in versions:
