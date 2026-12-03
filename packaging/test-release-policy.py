@@ -1,4 +1,7 @@
 import importlib.util
+import json
+import shutil
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -68,6 +71,30 @@ class ReleasePolicy(unittest.TestCase):
         self.assertEqual([row["advisory"] for row in rows if row["blocks"]], ["RUSTSEC-2026-0001"])
         self.assertTrue(triage.in_range("1.0.0", ">= 1.0.0, < 1.0.1"))
         self.assertFalse(triage.in_range("1.0.1", ">= 1.0.0, < 1.0.1"))
+
+
+    @unittest.skipUnless(shutil.which("trivy") and shutil.which("yq"), "requires CI scanner tools")
+    def test_native_waiver_scope_and_expiration(self):
+        advisory = "RUSTSEC-2000-0001"
+        item = {"VulnerabilityID": advisory, "PkgName": "demo", "InstalledVersion": "1.0.0",
+                "FixedVersion": "1.1.0", "Severity": "HIGH", "Status": "fixed"}
+        raw = {"SchemaVersion": 2, "ArtifactName": "test", "ArtifactType": "filesystem", "Results": [
+            {"Type": "cargo", "Class": "lang-pkgs", "Target": target, "Vulnerabilities": [item]}
+            for target in ("Cargo.lock", "other/Cargo.lock")
+        ]}
+        active = {"id": advisory, "paths": ["Cargo.lock"], "statement": "Test active scope", "expired_at": "2099-01-01"}
+        expired = {**active, "expired_at": "2000-01-01"}
+        absent = {**active, "paths": ["absent/Cargo.lock"]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory)
+            (report / "trivy.json").write_text(json.dumps(raw))
+            waiver = report / ".trivyignore.yaml"
+            waiver.write_text(json.dumps({"vulnerabilities": [active, expired, absent]}))
+            matches = security.waiver_matches(report, waiver)
+        self.assertEqual([keys for _, keys in matches], [
+            {("Cargo.lock", advisory, "demo", "1.0.0")}, set(), set(),
+        ])
 
 
 if __name__ == "__main__":

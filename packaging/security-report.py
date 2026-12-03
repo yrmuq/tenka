@@ -1,6 +1,9 @@
 import json
+import os
 import re
+import subprocess
 import sys
+import tempfile
 from functools import cache
 from pathlib import Path
 from urllib.error import HTTPError
@@ -78,6 +81,50 @@ def classify(raw, metadata, released=is_released):
     return sorted(findings, key=lambda row: (not row["blocks"], row["package"], row["advisory"]))
 
 
+def vulnerability_keys(raw):
+    return {
+        (result["Target"], item["VulnerabilityID"], item["PkgName"], item["InstalledVersion"])
+        for result in raw.get("Results", [])
+        for item in result.get("Vulnerabilities") or ()
+    }
+
+
+def waiver_matches(report, waiver_file):
+    if not waiver_file.exists():
+        return []
+    entries = json.loads(subprocess.check_output(
+        ["yq", "-o=json", ".vulnerabilities // []", waiver_file], text=True,
+    ))
+    if not isinstance(entries, list):
+        raise ValueError("Trivy vulnerability waivers must be a list")
+    for entry in entries:
+        if not isinstance(entry, dict) or not (
+            entry.get("id") and entry.get("statement") and entry.get("expired_at")
+            and (entry.get("paths") or entry.get("purls"))
+        ):
+            raise ValueError("Trivy vulnerability waivers require an ID, scope, statement and expiration")
+
+    with tempfile.TemporaryDirectory() as directory:
+        config = Path(directory) / "waiver.yaml"
+
+        def convert(ignorefile):
+            filtered = subprocess.check_output(
+                ["trivy", "convert", "--ignorefile", ignorefile, "--format", "json", report / "trivy.json"],
+                text=True,
+            )
+            return vulnerability_keys(json.loads(filtered))
+
+        # Let Trivy validate the original file and resolve paths, purls and expiration.
+        convert(waiver_file)
+        baseline = convert("/dev/null")
+        matches = []
+        # Evaluate entries individually so overlapping scopes don't appear obsolete.
+        for entry in entries:
+            config.write_text(json.dumps({"vulnerabilities": [entry]}))
+            matches.append((entry, baseline - convert(config)))
+        return matches
+
+
 def markdown(value):
     return str(value).replace("|", "&#124;").replace("\n", " ").replace("\r", " ").replace("`", "'")
 
@@ -85,7 +132,18 @@ def markdown(value):
 def main():
     report, metadata = map(Path, sys.argv[1:])
     findings = classify(json.loads((report / "trivy.json").read_text()), json.loads(metadata.read_text()))
+    matches = waiver_matches(report, Path(".trivyignore.yaml"))
+    waived = set().union(*(keys for _, keys in matches))
+    blocking = set()
+    for row in findings:
+        key = (row["target"], row["advisory"], row["package"], row["installed"])
+        row["waived"] = key in waived
+        if row["blocks"]:
+            blocking.add(key)
     (report / "findings.json").write_text(json.dumps(findings, indent=2) + "\n")
+    if os.environ.get("CLEANUP_WAIVERS") == "true":
+        obsolete = [index for index, (_, keys) in enumerate(matches) if not keys]
+        (report / "obsolete-waivers.json").write_text(json.dumps(obsolete) + "\n")
     print("### Trivy vulnerability scan")
     if not findings:
         print("No vulnerabilities reported for this checkout.")
@@ -96,9 +154,20 @@ def main():
         fix = ", ".join(row["fixes"]) or (f"Unverified ({row['suggested']})" if row["suggested"] else "None")
         values = (
             row["advisory"], row["package"], row["platform"], row["installed"], fix,
-            row["severity"], "Yes" if row["blocks"] else "No",
+            row["severity"], ("Waived" if row["waived"] else "Yes") if row["blocks"] else "No",
         )
         print("| " + " | ".join(map(markdown, values)) + " |")
+
+
+    print("\n### Active waivers for release-blocking findings")
+    active = [entry for entry, keys in matches if blocking & keys]
+    if active:
+        print("| Advisory | Statement | Expires |")
+        print("| --- | --- | --- |")
+        for entry in active:
+            print("| " + " | ".join(markdown(entry[key]) for key in ("id", "statement", "expired_at")) + " |")
+    else:
+        print("None.")
 
 
 if __name__ == "__main__":

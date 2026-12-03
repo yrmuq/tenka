@@ -20,27 +20,13 @@ permissions:
 jobs:
   release-scan:
     if: github.ref == 'refs/heads/dev' && inputs.release_scan
-    runs-on: ubuntu-24.04
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Verify the requested source SHA
-        env:
-          EXPECTED_SHA: ${{ inputs.expected_sha }}
-        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-      - uses: ./.github/actions/trivy
-        with:
-          report: ${{ runner.temp }}/trivy-report
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-trivy-${{ github.sha }}
-          path: ${{ runner.temp }}/trivy-report
-          if-no-files-found: error
-      - name: Block release on a platform-applicable HIGH or CRITICAL with a released fix
-        run: jq -e 'all(.[]; .blocks == false)' "$RUNNER_TEMP/trivy-report/findings.json"
+    uses: ./.github/workflows/trivy.yml
+    with:
+      source_sha: ${{ github.sha }}
+      expected_sha: ${{ inputs.expected_sha }}
+      release_scan: true
 
   build:
     if: github.ref == 'refs/heads/dev' && !inputs.release_scan

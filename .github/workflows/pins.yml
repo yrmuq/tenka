@@ -31,17 +31,17 @@ jobs:
         run: |
           set -euo pipefail
           python3 ../packaging/update-appimage-pins.py
-          if git diff --quiet -- packaging/appimage-pins.env packaging/trivy-pins.env; then exit 0; fi
+          if git diff --quiet -- packaging/appimage-pins.env; then exit 0; fi
           base=$(git rev-parse HEAD)
           branch="tenka-ci/pins-$base"
           if gh pr list --base deps --head "$branch" --state open --json number --jq 'length > 0' | grep -qx true; then
             gh workflow run dependabot-queue.yml --ref main
             exit 0
           fi
-          git add packaging/appimage-pins.env packaging/trivy-pins.env
+          git add packaging/appimage-pins.env
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-              commit -m 'Update verified AppImage and Trivy tools'
+              commit -m 'Update verified AppImage tools'
           git push origin "HEAD:refs/heads/$branch"
-          gh pr create --base deps --head "$branch" --title 'Update verified AppImage and Trivy tools' \
+          gh pr create --base deps --head "$branch" --title 'Update verified AppImage tools' \
             --body 'Update release pins and SHA-256 digests from their official repositories.'
           gh workflow run dependabot-queue.yml --ref main

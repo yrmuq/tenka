@@ -14,38 +14,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  scan:
+  source:
     if: >-
-      github.event_name != 'pull_request_target' ||
-      (github.event.pull_request.user.login == 'dependabot[bot]' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'pull_request_target' ||
+       (github.event.pull_request.user.login == 'dependabot[bot]' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     outputs:
-      sha: ${{ steps.source.outputs.commit }}
+      sha: ${{ steps.deps.outputs.commit }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        id: source
+      - name: Resolve the deps tip
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: deps
         with:
           ref: deps
           persist-credentials: false
-          path: deps-source
-      - uses: ./.github/actions/trivy
-        with:
-          source: deps-source
-          report: ${{ runner.temp }}/trivy-report
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: deps-trivy-${{ steps.source.outputs.commit }}
-          path: ${{ runner.temp }}/trivy-report
-          if-no-files-found: error
+
+  scan:
+    needs: source
+    permissions:
+      contents: read
+    uses: ./.github/workflows/trivy.yml
+    with:
+      source_sha: ${{ needs.source.outputs.sha }}
+      artifact_name: deps-trivy-${{ needs.source.outputs.sha }}
+      cleanup_waivers: true
 
   triage:
-    needs: scan
+    needs: [source, scan]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
@@ -58,16 +57,16 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.scan.outputs.sha }}
+          ref: ${{ needs.source.outputs.sha }}
           path: deps-source
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: deps-trivy-${{ needs.scan.outputs.sha }}
+          name: deps-trivy-${{ needs.source.outputs.sha }}
           path: ${{ runner.temp }}/trivy-report
       - name: Route verified fixes to dependency PRs
         env:
           GH_TOKEN: ${{ github.token }}
-          SCANNED_SHA: ${{ needs.scan.outputs.sha }}
+          SCANNED_SHA: ${{ needs.source.outputs.sha }}
         run: |
           python3 packaging/triage-security.py triage "$RUNNER_TEMP/trivy-report" deps-source
           gh workflow run dependabot-queue.yml --ref main
