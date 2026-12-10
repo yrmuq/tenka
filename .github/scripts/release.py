@@ -1,0 +1,285 @@
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+
+VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
+SHA = re.compile(r"[a-f0-9]{40}")
+MAIN = "refs/heads/main"
+WEEKLY = "tenka-weekly"
+PUBLISHED = "tenka-weekly-published"
+
+
+def command(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def git(*args):
+    return command("git", *args)
+
+
+def endpoint(path):
+    return f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}"
+
+
+def api(path):
+    return json.loads(command("gh", "api", endpoint(path)))
+
+
+def rows(path, selector=".[]"):
+    values = command("gh", "api", endpoint(path), "--paginate", "--jq", selector)
+    return [json.loads(value) for value in values.splitlines()]
+
+
+def emit(**values):
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+        for key, value in values.items():
+            print(f"{key}={value}", file=output)
+
+
+def date(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def friday(now):
+    day = now.date() - timedelta(days=(now.weekday() - 4) % 7)
+    cutoff = datetime.combine(day, datetime.min.time(), timezone.utc).replace(hour=17)
+    return cutoff if cutoff <= now else cutoff - timedelta(days=7)
+
+
+def cutoff_tip(activities, current, cutoff):
+    history = [entry for entry in activities if entry["ref"] == MAIN]
+    if not history or history[0]["after"] != current:
+        raise ValueError("GitHub activity has not caught up with main")
+    for entry in history:
+        if date(entry["timestamp"]) <= cutoff:
+            return entry["after"]
+    result = history[-1]["before"]
+    if result == "0" * 40:
+        raise ValueError("main did not exist by the cutoff")
+    return result
+
+
+def version_of(ref):
+    version = VERSION.fullmatch(git("show", f"{ref}:VERSION"))
+    return tuple(map(int, version.groups()))
+
+
+def changed(base, head):
+    env = {**os.environ, "GITHUB_OUTPUT": "/dev/stdout"}
+    result = subprocess.check_output(
+        ["bash", ".github/scripts/changes.sh", base, head], env=env, text=True,
+    )
+    return result.strip() == "program=true"
+
+
+def stable_releases(releases):
+    return {
+        row["tag_name"]: row for row in releases
+        if not (row["draft"] or row["prerelease"]) and VERSION.fullmatch(row["tag_name"])
+    }
+
+
+def latest_stable(stable):
+    return max(stable, key=lambda tag: tuple(map(int, VERSION.fullmatch(tag).groups())), default="")
+
+
+def allocate(records, series, cutoff):
+    prefix = f"{WEEKLY}/{cutoff:%Y-%m-%d}/"
+    reserved = sorted(name for name in records if name.startswith(prefix))
+    if reserved:
+        if len(reserved) != 1:
+            raise ValueError("More than one version was reserved for this cutoff")
+        return reserved[0].removeprefix(prefix), reserved[0]
+    patches = []
+    for name in records:
+        version = VERSION.fullmatch(name.rsplit("/", 1)[-1])
+        if version and ".".join(version.groups()[:2]) == series:
+            patches.append(int(version[3]))
+    tag = f"v{series}.{max(patches, default=0) + 1}"
+    return tag, prefix + tag
+
+
+def verify_release_scan(sha, merged):
+    runs = rows(f"actions/workflows/trivy.yml/runs?head_sha={sha}&event=workflow_dispatch&branch=dev&per_page=100&status=success", ".workflow_runs[]")
+    merge_time = date(merged)
+    for run in runs:
+        scanned = date(run["updated_at"])
+        if (run["head_sha"] == sha and run["display_title"] == f"Pre-release Trivy {sha}"
+                and timedelta(0) <= merge_time - scanned <= timedelta(hours=24)):
+            return
+    raise ValueError(f"No fresh, successful pre-merge Trivy scan for {sha}")
+
+
+def tag_exists(tag):
+    return bool(git("tag", "--list", tag))
+
+
+def refresh():
+    git("fetch", "origin", "--tags", "main", "dev")
+
+
+def plan(mode):
+    source = os.environ["GITHUB_SHA"]
+    if mode == "feature":
+        parents = git("rev-list", "--parents", "-n", "1", source).split()
+        if len(parents) != 3 or git("show", "-s", "--format=%s", source) != "Merge branch 'dev'":
+            print("No feature release: main was not updated by a dev release merge.")
+            return
+
+    refresh()
+    releases = rows("releases?per_page=100")
+    stable = stable_releases(releases)
+    latest = latest_stable(stable)
+    if mode == "feature":
+        major, minor, _ = version_of(source)
+        tag = f"v{major}.{minor + 1}.0"
+        if tag in stable:
+            print(f"{tag} was already published.")
+            return
+        base = latest or parents[1]
+        if not changed(base, source):
+            print("No feature release: there are no program changes since the last stable version.")
+            return
+        if subprocess.run(["git", "merge-base", "--is-ancestor", parents[2], "origin/dev"]).returncode:
+            raise ValueError("The merge's second parent is not an ancestor of dev")
+        verify_release_scan(parents[2], git("show", "-s", "--format=%cI", source))
+        emit(source=source, version=tag[1:], release_date=git("show", "-s", "--format=%cs", source))
+        return
+
+    run = api(f"actions/runs/{os.environ['GITHUB_RUN_ID']}")
+    cutoff = friday(date(run["created_at"]))
+    records = set(git("tag", "--list").splitlines()) | {row["tag_name"] for row in releases}
+    date_prefix = f"{WEEKLY}/{cutoff:%Y-%m-%d}/"
+    reserved = next((name for name in records if name.startswith(date_prefix)), "")
+    if reserved:
+        source = git("rev-parse", f"{reserved}^{{commit}}")
+    else:
+        for attempt in range(3):
+            current = api("git/ref/heads/main")["object"]["sha"]
+            activity = rows("activity?ref=refs/heads/main&direction=desc&per_page=100")
+            try:
+                source = cutoff_tip(activity, current, cutoff)
+                break
+            except ValueError:
+                if attempt == 2:
+                    raise
+                time.sleep(3)
+    if not SHA.fullmatch(source):
+        raise ValueError("Invalid cutoff SHA")
+    git("fetch", "origin", source)
+    source_series = version_of(source)[:2]
+    series = ".".join(map(str, source_series))
+    current_series = version_of("origin/main")[:2]
+    if source_series != current_series:
+        raise ValueError(f"A different stable series is already on main; cutoff {cutoff.isoformat()} is frozen at {source}")
+    tag, reservation = allocate(records, series, cutoff)
+    published = f"{PUBLISHED}/{cutoff:%Y-%m-%d}/{tag}"
+    if published in records or tag in stable:
+        print(f"The cutoff at {cutoff.isoformat()} was already published as {tag}.")
+        return
+    base = latest or git("rev-list", "--max-parents=0", source).splitlines()[0]
+    if not changed(base, source):
+        print(f"No program changes for the cutoff at {cutoff.isoformat()}.")
+        return
+    if reservation not in records and os.environ["GITHUB_EVENT_NAME"] == "schedule":
+        git("push", "origin", f"{source}:refs/tags/{reservation}")
+    emit(source=source, version=tag[1:], release_date=cutoff.date().isoformat())
+
+
+def set_version(version, release_date):
+    old = Path("VERSION").read_text().strip()
+    if old == version:
+        return
+    command("python3", ".github/scripts/set-version.py", old, version, release_date)
+
+
+def stamp(version, release_date):
+    set_version(version, release_date)
+    git("add", "VERSION", "Cargo.toml", "Cargo.lock", ".github/flatpak")
+    git("-c", "user.name=github-actions[bot]", "-c",
+        "user.email=41898282+github-actions[bot]@users.noreply.github.com", "commit", "-m", f"Release v{version}")
+    return git("rev-parse", "HEAD")
+
+
+def retain_and_stamp_main(mode, source, tag, release_date):
+    version = tag[1:]
+    current = git("rev-parse", "origin/main")
+    if mode == "weekly":
+        reservation = f"{WEEKLY}/{release_date}/{tag}"
+        if source != git("rev-parse", f"{reservation}^{{commit}}"):
+            raise ValueError("The release source does not match the reserved cutoff")
+    if (version_of(current) > tuple(map(int, version.split(".")))
+            or subprocess.run(["git", "merge-base", "--is-ancestor", source, current]).returncode):
+        raise ValueError(f"main has moved beyond the release version or diverged from {source}")
+    if tag_exists(tag):
+        target = git("rev-parse", f"refs/tags/{tag}^{{commit}}")
+        if git("rev-parse", f"{target}^") != source or git("show", f"{target}:VERSION") != version:
+            raise ValueError("An existing tag describes a different release")
+    else:
+        git("switch", "--detach", source)
+        target = stamp(version, release_date)
+        git("tag", tag, target)
+
+    if current == source:
+        main_target = target
+    elif git("show", f"{current}:VERSION") == version:
+        main_target = current
+    else:
+        git("switch", "--detach", current)
+        main_target = stamp(version, release_date)
+    git("push", "--atomic", "origin", f"{main_target}:{MAIN}", f"refs/tags/{tag}")
+    return target
+
+
+def publish(mode, source, version, release_date, directory):
+    refresh()
+    tag = f"v{version}"
+    path = Path(directory).resolve()
+    appimage = "Tenka-x86_64.AppImage"
+    ref = "io.github.yrmuq.tenka.flatpakref"
+    assets = {appimage, f"{appimage}.zsync", ref, "SHA256SUMS"}
+    if {entry.name for entry in path.iterdir()} != assets:
+        raise ValueError("Unexpected release asset set")
+    subprocess.run(["sha256sum", "--check", "SHA256SUMS"], cwd=path, check=True)
+
+    target = retain_and_stamp_main(mode, source, tag, release_date)
+    view = ["gh", "release", "view", tag, "--json", "isDraft,isPrerelease,tagName,targetCommitish,assets"]
+    if tag not in {row["tag_name"] for row in rows("releases?per_page=100")}:
+        command("gh", "release", "create", tag, "--target", target, "--verify-tag",
+                "--title", f"Tenka {tag}", "--generate-notes", "--draft")
+    if json.loads(command(*view))["isDraft"]:
+        command("gh", "release", "upload", tag, "--clobber", *(str(path / name) for name in sorted(assets)))
+
+    release = json.loads(command(*view))
+    if release["isPrerelease"] or release["targetCommitish"] != target:
+        raise ValueError("Unexpected release source or channel")
+    hashes = dict(line.split()[::-1] for line in (path / "SHA256SUMS").read_text().splitlines())
+    hashes["SHA256SUMS"] = command("sha256sum", str(path / "SHA256SUMS")).split()[0]
+    if {asset["name"]: asset["digest"] for asset in release["assets"]} != {
+        name: f"sha256:{checksum}" for name, checksum in hashes.items()
+    }:
+        raise ValueError("Published asset names or digests do not match the verified build")
+    if release["isDraft"]:
+        command("gh", "release", "edit", tag, "--draft=false", "--latest")
+    if api("releases/latest")["tag_name"] != tag:
+        raise ValueError("The release did not become GitHub Latest")
+    if mode == "weekly":
+        git("push", "origin", f"{target}:refs/tags/{PUBLISHED}/{release_date}/{tag}")
+
+
+if __name__ == "__main__":
+    operation, *args = sys.argv[1:]
+    if operation == "plan":
+        plan(*args)
+    elif operation == "version":
+        set_version(*args)
+    elif operation == "publish":
+        publish(*args)
+    else:
+        raise ValueError(f"Unknown release operation {operation}")

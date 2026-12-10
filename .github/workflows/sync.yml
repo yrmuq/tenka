@@ -1,0 +1,58 @@
+name: Sync main into dev
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      refresh:
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  contents: write
+
+concurrency:
+  group: tenka-main-to-dev
+  queue: max
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Integrate main and dispatch validation for the exact dev SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REFRESH: ${{ inputs.refresh }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for _ in 1 2; do
+            git fetch origin main dev
+            before=$(git rev-parse origin/dev)
+            if git merge-base --is-ancestor origin/main "$before"; then
+              echo 'dev already includes main.'
+              if [[ "$REFRESH" == true ]]; then
+                gh workflow run dev.yml --ref dev -f expected_sha="$before" -f refresh=true
+              fi
+              exit 0
+            fi
+            git switch --detach "$before"
+            if ! git merge --no-edit origin/main; then
+              git merge --abort
+              echo '::warning::main conflicts with dev; dev was left untouched.'
+              exit 0
+            fi
+            head=$(git rev-parse HEAD)
+            if git push origin "$head:refs/heads/dev"; then
+              gh workflow run dev.yml --ref dev -f expected_sha="$head" -f base_sha="$before" -f refresh="${REFRESH:-false}"
+              exit 0
+            fi
+          done
+          exit 1

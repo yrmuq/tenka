@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.yrmuq.tenka</id>
+  <name>Tenka</name>
+  <summary>Convert images to JPEG XL and WebP</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <description>
+    <p>Tenka converts still JPEG, PNG and WebP images and chooses compression settings based on file size and visual similarity.</p>
+    <p>Batch conversions preserve folder structure. A comparison window shows original and converted images with linked zoom and pan.</p>
+  </description>
+  <launchable type="desktop-id">io.github.yrmuq.tenka.desktop</launchable>
+  <url type="homepage">https://github.com/yrmuq/tenka</url>
+  <url type="bugtracker">https://github.com/yrmuq/tenka/issues</url>
+  <content_rating type="oars-1.1"/>
+</component>

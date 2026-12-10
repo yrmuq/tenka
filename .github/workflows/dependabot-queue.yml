@@ -1,13 +1,10 @@
-name: Queue Dependabot checks
+name: Queue dependency checks
 on:
-  pull_request_target:
-    branches: [deps]
-    types: [opened, reopened, synchronize, ready_for_review]
-  push:
-    branches: [deps]
   workflow_run:
-    workflows: [Stable release]
+    workflows: [Trivy, Stable feature release, Weekly stable patch release]
     types: [completed]
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -17,28 +14,26 @@ permissions:
 
 concurrency:
   group: tenka-dependabot-queue
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   queue:
     if: >-
-      (github.event_name != 'pull_request_target' ||
-       github.event.pull_request.user.login == 'dependabot[bot]' ||
-       github.event.pull_request.user.login == 'github-actions[bot]') &&
-      (github.event_name != 'workflow_run' ||
-       (github.event.workflow_run.head_branch == 'main' &&
-        github.event.workflow_run.conclusion == 'success'))
-    runs-on: ubuntu-24.04
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       ((github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.name == 'Trivy') ||
+        github.event.workflow_run.head_branch == 'main'))
+    runs-on: ubuntu-26.04
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Queue eligible PRs for the current deps commit
+      - name: Queue eligible PRs for the current main commit
         run: |
           set -euo pipefail
-          base=$(gh api "repos/$GH_REPO/git/ref/heads/deps" --jq .object.sha)
+          base=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
           runs=$(gh api --paginate "repos/$GH_REPO/actions/workflows/dependabot-checks.yml/runs?event=workflow_dispatch&branch=main&per_page=100" --jq '.workflow_runs[].display_title')
-          prs=$(gh api --paginate "repos/$GH_REPO/pulls?state=open&base=deps&per_page=100" | jq -r '
+          prs=$(gh api --paginate "repos/$GH_REPO/pulls?state=open&base=main&per_page=100" --jq '
             .[] | select(.draft == false and .head.repo.full_name == .base.repo.full_name and
               ((.user.login == "dependabot[bot]" and (.head.ref | startswith("dependabot/"))) or
                (.user.login == "github-actions[bot]" and (.head.ref | test("^tenka-ci/(pins|security|waivers)-")))))
@@ -48,6 +43,5 @@ jobs:
             [[ -n "$number" ]] || continue
             title="Dependency PR #$number $head $base"
             if grep -Fxq "$title" <<< "$runs"; then continue; fi
-            gh workflow run dependabot-checks.yml --ref main \
-              -f number="$number" -f head="$head" -f base="$base"
+            gh workflow run dependabot-checks.yml --ref main -f number="$number" -f head="$head" -f base="$base"
           done <<< "$prs"

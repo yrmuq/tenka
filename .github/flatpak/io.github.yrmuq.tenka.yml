@@ -1,0 +1,40 @@
+app-id: io.github.yrmuq.tenka
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: tenka
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=home
+  - --talk-name=org.freedesktop.FileManager1
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_NET_OFFLINE: 'true'
+modules:
+  - name: tenka
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --offline --locked -p tenka
+      - install -Dm755 target/release/tenka /app/bin/tenka
+      - install -Dm644 packaging/io.github.yrmuq.tenka.desktop /app/share/applications/io.github.yrmuq.tenka.desktop
+      - install -Dm644 assets/io.github.yrmuq.tenka.png /app/share/icons/hicolor/256x256/apps/io.github.yrmuq.tenka.png
+      - install -Dm644 .github/flatpak/io.github.yrmuq.tenka.metainfo.xml /app/share/metainfo/io.github.yrmuq.tenka.metainfo.xml
+      - install -Dm644 languages/English.ini /app/share/tenka/languages/English.ini
+      - install -Dm644 languages/Russian.ini /app/share/tenka/languages/Russian.ini
+      - install -Dm644 LICENSE /app/share/doc/tenka/LICENSE
+      - cargo metadata --offline --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu | python3 .github/scripts/collect-notices.py > /app/share/doc/tenka/THIRD_PARTY_NOTICES
+    sources:
+      - type: dir
+        path: ../../
+        skip:
+          - .git
+          - .flatpak-builder
+          - dist
+          - target

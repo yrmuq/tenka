@@ -1,0 +1,25 @@
+name: Weekly stable patch release
+on:
+  schedule:
+    - cron: "0 17 * * 5"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: tenka-publication
+  queue: max
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/stable.yml
+    with:
+      mode: weekly
+    secrets:
+      FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
+    permissions:
+      actions: write
+      contents: write
+      id-token: write
+      pages: write

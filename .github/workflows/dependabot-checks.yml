@@ -12,7 +12,7 @@ on:
         type: string
         required: true
       base:
-        description: Exact deps commit to test against
+        description: Exact main commit to test against
         type: string
         required: true
 
@@ -21,13 +21,17 @@ permissions: {}
 jobs:
   check:
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    concurrency:
+      group: tenka-dependency-check-${{ inputs.number }}
+      cancel-in-progress: true
     permissions:
       contents: read
       pull-requests: read
     outputs:
       metadata: ${{ steps.request.outputs.metadata }}
+      eligible: ${{ steps.policy.outputs.eligible }}
     steps:
       - name: Verify Dependabot request
         id: request
@@ -40,14 +44,14 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$PR" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          test "$(gh api "repos/$GH_REPO/git/ref/heads/deps" --jq .object.sha)" = "$BASE_SHA"
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$BASE_SHA"
           request=$(gh api "repos/$GH_REPO/pulls/$PR")
           jq -e \
             --arg repo "$GH_REPO" --arg head "$HEAD_SHA" '
               .state == "open" and .draft == false and .head.repo.full_name == $repo and
               ((.user.login == "dependabot[bot]" and (.head.ref | startswith("dependabot/"))) or
                (.user.login == "github-actions[bot]" and (.head.ref | test("^tenka-ci/(pins|security|waivers)-")))) and
-              .head.sha == $head and .base.ref == "deps"
+              .head.sha == $head and .base.ref == "main"
             ' <<< "$request"
           printf 'metadata=%s\n' "$(jq -c '{body, head: {ref: .head.ref}}' <<< "$request")" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,7 +69,17 @@ jobs:
           git switch --detach "$BASE_SHA"
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
             merge --no-ff --no-commit "$HEAD_SHA"
+      - name: Require a non-major dependency update
+        id: policy
+        env:
+          BASE_SHA: ${{ inputs.base }}
+          PR_METADATA: ${{ steps.request.outputs.metadata }}
+        run: |
+          git show "$BASE_SHA:.github/scripts/dependency-policy.py" > "$RUNNER_TEMP/dependency-policy.py"
+          branch=$(jq -er .head.ref <<< "$PR_METADATA")
+          python3 "$RUNNER_TEMP/dependency-policy.py" "$BASE_SHA" "$branch" "$PR_METADATA"
       - name: Build and smoke-test the merged code
+        if: steps.policy.outputs.eligible == 'true'
         uses: ./.github/actions/build
         with:
           channel: dev
@@ -73,6 +87,7 @@ jobs:
 
   scan:
     needs: check
+    if: needs.check.outputs.eligible == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/trivy.yml
@@ -85,10 +100,10 @@ jobs:
   merge:
     needs: [check, scan]
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     concurrency:
       group: tenka-publication
-      cancel-in-progress: false
+      queue: max
     permissions:
       actions: write
       contents: write
@@ -105,12 +120,12 @@ jobs:
           set -euo pipefail
           [[ "$PR" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
           details=$(gh api "repos/$GH_REPO/pulls/$PR")
-          base=$(gh api "repos/$GH_REPO/git/ref/heads/deps" --jq .object.sha)
+          base=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
           if [[ "$base" != "$BASE_SHA" ]] || ! jq -e --arg repo "$GH_REPO" --arg head "$HEAD_SHA" '
             .state == "open" and .draft == false and .head.repo.full_name == $repo and
             ((.user.login == "dependabot[bot]" and (.head.ref | startswith("dependabot/"))) or
              (.user.login == "github-actions[bot]" and (.head.ref | test("^tenka-ci/(pins|security|waivers)-")))) and
-            .head.sha == $head and .base.ref == "deps"
+            .head.sha == $head and .base.ref == "main"
           ' <<< "$details" >/dev/null; then
             echo "PR #$PR changed after testing or cannot be merged. Leaving it open."
             gh workflow run dependabot-queue.yml --ref main
@@ -124,6 +139,4 @@ jobs:
             gh api --method DELETE "repos/$GH_REPO/git/refs/heads/$branch"
           fi
           gh workflow run dependabot-queue.yml --ref main
-          if jq -e '(.body // "") | contains("<!-- tenka-security: ")' <<< "$details" >/dev/null; then
-            gh workflow run trivy-scheduled.yml --ref main
-          fi
+          gh workflow run sync.yml --ref main

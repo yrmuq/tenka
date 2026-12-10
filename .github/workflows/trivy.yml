@@ -2,7 +2,7 @@ name: Trivy
 run-name: ${{ inputs.release_scan && format('Pre-release Trivy {0}', inputs.expected_sha) || format('Trivy {0}', github.sha) }}
 on:
   pull_request:
-    branches: [main, dev, deps]
+    branches: [main, dev]
   workflow_dispatch:
     inputs:
       release_scan:
@@ -37,8 +37,11 @@ permissions:
 
 jobs:
   scan:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
+    concurrency:
+      group: tenka-trivy-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     steps:
       - name: Validate scan request
         env:
@@ -99,21 +102,28 @@ jobs:
         env:
           SCAN_SOURCE: scan-source
           SCAN_REPORT: ${{ runner.temp }}/trivy-report
+          CHECK_WAIVERS: ${{ inputs.cleanup_waivers || inputs.release_scan }}
           CLEANUP_WAIVERS: ${{ inputs.cleanup_waivers }}
-        run: bash packaging/scan-security.sh
+          RELEASE_SCAN: ${{ inputs.release_scan }}
+        run: bash .github/scripts/scan-security.sh
+      - name: Save unfiltered SARIF
+        env:
+          SCAN_REPORT: ${{ runner.temp }}/trivy-report
+        run: trivy convert --ignorefile /dev/null --format sarif --output "$SCAN_REPORT/trivy.sarif" "$SCAN_REPORT/trivy.json"
       - name: Test native scoped waivers
         if: inputs.release_scan
         run: |
           command -v trivy
           command -v yq
-          python3 packaging/test-release-policy.py
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/test-ci-policy.py
       - name: Require this PR's security fixes
         if: inputs.pr_metadata != ''
         env:
           METADATA: ${{ inputs.pr_metadata }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           printf '%s\n' "$METADATA" > "$RUNNER_TEMP/dependency-pr.json"
-          python3 packaging/triage-security.py verify "$RUNNER_TEMP/trivy-report" "$RUNNER_TEMP/dependency-pr.json"
+          python3 .github/scripts/triage-security.py verify "$RUNNER_TEMP/trivy-report" "$RUNNER_TEMP/dependency-pr.json"
       - name: Require applicable HIGH and CRITICAL fixes before release
         if: inputs.release_scan
         run: jq -e 'all(.[]; .blocks == false or .waived == true)' "$RUNNER_TEMP/trivy-report/findings.json"

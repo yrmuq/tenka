@@ -1,39 +1,93 @@
 name: Development build
-run-name: ${{ inputs.release_scan && format('Pre-release Trivy {0}', inputs.expected_sha) || format('Development build {0}', github.sha) }}
-
+run-name: Development build ${{ github.sha }}${{ inputs.include_flatpak && ' + Flatpak' || '' }}
 on:
   push:
     branches: [dev]
   workflow_dispatch:
     inputs:
-      release_scan:
-        description: Run a fresh scan for a stable release
+      include_flatpak:
+        description: Add an x86_64 Flatpak test package to this draft
         type: boolean
         default: false
       expected_sha:
-        description: Exact dev SHA for the stable-release scan
+        description: Exact SHA from automatic main-to-dev sync
         type: string
+      base_sha:
+        description: Dev SHA before automatic sync
+        type: string
+      refresh:
+        description: Refresh the draft after stable version synchronization
+        type: boolean
+        default: false
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  release-scan:
-    if: github.ref == 'refs/heads/dev' && inputs.release_scan
+  plan:
+    if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-26.04
+    concurrency:
+      group: tenka-dev-plan
+      cancel-in-progress: true
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate workflow and CI changes
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/test-ci-policy.py
+          for script in .github/scripts/*.sh; do bash -n "$script"; done
+          ruby -rpsych -e 'ARGV.each { |file| Psych.parse_file(file) }' .github/workflows/*.yml .github/dependabot.yml .github/actions/*/action.yml
+      - name: Select the checks for this revision
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ inputs.base_sha || github.event.before }}
+          EXPECTED: ${{ inputs.expected_sha }}
+          FLATPAK: ${{ inputs.include_flatpak }}
+          REFRESH: ${{ inputs.refresh }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$EXPECTED" && "$EXPECTED" != "$GITHUB_SHA" ]]; then
+            echo "dev advanced before the requested SHA could run."
+            exit 0
+          fi
+          program=true
+          if [[ -n "$BEFORE" ]]; then
+            [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]]
+            if [[ "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+              program=$(GITHUB_OUTPUT=/dev/stdout bash .github/scripts/changes.sh "$BEFORE" "$GITHUB_SHA")
+              program=${program#program=}
+            fi
+          fi
+          if [[ "$program" != true && "$FLATPAK" != true && "$REFRESH" != true ]]; then exit 0; fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$FLATPAK" != true ]]; then
+            count=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/dev.yml/runs?branch=dev&head_sha=$GITHUB_SHA&status=success" \
+              --jq '[.workflow_runs[] | select(.display_title | endswith(" + Flatpak") | not)] | length')
+            if [[ "$count" != 0 ]]; then
+              draft=$(gh api "repos/$GITHUB_REPOSITORY/releases" \
+                --jq '.[] | select(.draft and .tag_name == "dev-draft" and (.assets | length == 2)) | .target_commitish')
+              if [[ "$draft" == "$GITHUB_SHA" ]]; then exit 0; fi
+            fi
+          fi
+          echo 'build=true' >> "$GITHUB_OUTPUT"
+
+  appimage:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    concurrency:
+      group: tenka-dev-appimage
+      cancel-in-progress: true
     permissions:
       contents: read
-    uses: ./.github/workflows/trivy.yml
-    with:
-      source_sha: ${{ github.sha }}
-      expected_sha: ${{ inputs.expected_sha }}
-      release_scan: true
-
-  build:
-    if: github.ref == 'refs/heads/dev' && !inputs.release_scan
-    runs-on: ubuntu-24.04
-    concurrency:
-      group: tenka-dev-build
-      cancel-in-progress: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,57 +97,94 @@ jobs:
           channel: dev
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Tenka-x86_64-${{ github.sha }}
-          path: |
-            dist/Tenka-x86_64.AppImage
-            dist/SHA256SUMS
+          name: appimage-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+
+  flatpak:
+    needs: plan
+    if: needs.plan.outputs.build == 'true' && inputs.include_flatpak
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    concurrency:
+      group: tenka-dev-flatpak
+      cancel-in-progress: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash .github/scripts/build-flatpak.sh test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flatpak-${{ github.sha }}
+          path: dist/
           if-no-files-found: error
 
   draft:
-    needs: build
-    runs-on: ubuntu-24.04
+    needs: [appimage, flatpak]
+    if: ${{ !cancelled() && needs.appimage.result == 'success' && (!inputs.include_flatpak || needs.flatpak.result == 'success') }}
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     concurrency:
       group: tenka-dev-draft
-      cancel-in-progress: false
+      queue: max
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      INCLUDE_FLATPAK: ${{ inputs.include_flatpak }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: Tenka-x86_64-${{ github.sha }}
+          name: appimage-${{ github.sha }}
           path: dist
-      - name: Verify and update the development draft
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.include_flatpak
+        with:
+          name: flatpak-${{ github.sha }}
+          path: dist/flatpak
+      - name: Verify the assets and update the draft
         run: |
           set -euo pipefail
-          head_sha=$(gh api "repos/$GH_REPO/git/ref/heads/dev" --jq '.object.sha')
-          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
-            echo "A newer dev commit is already available."
+          if [[ $(gh api "repos/$GH_REPO/git/ref/heads/dev" --jq .object.sha) != "$GITHUB_SHA" ]]; then
+            echo 'A newer dev revision is available.'
             exit 0
           fi
-
           cd dist
           sha256sum --check SHA256SUMS
+          assets=(Tenka-x86_64.AppImage SHA256SUMS)
+          if [[ "$INCLUDE_FLATPAK" == true ]]; then
+            (cd flatpak && sha256sum --check SHA256SUMS)
+            cat flatpak/SHA256SUMS >> SHA256SUMS
+            mv flatpak/Tenka-x86_64.flatpak .
+            assets+=(Tenka-x86_64.flatpak)
+          fi
           tag=dev-draft
-          notes="AppImage development build from $GITHUB_SHA."
+          notes="Verified development build from $GITHUB_SHA."
           if gh release view "$tag" --json isDraft > draft.json 2>/dev/null; then
-            test "$(jq -r '.isDraft' draft.json)" = true
+            jq -e '.isDraft' draft.json
             gh release edit "$tag" --target "$GITHUB_SHA" --notes "$notes" --draft
           else
             gh release create "$tag" --draft --target "$GITHUB_SHA" --title "Tenka development build" --notes "$notes"
           fi
-          gh release upload "$tag" Tenka-x86_64.AppImage SHA256SUMS --clobber
-          stale=$(gh release view "$tag" --json assets --jq '.assets[].name | select(. != "Tenka-x86_64.AppImage" and . != "SHA256SUMS")')
+          gh release upload "$tag" "${assets[@]}" --clobber
+          gh release view "$tag" --json assets --jq '.assets[].name' > uploaded
           while IFS= read -r name; do
-            if [[ -n "$name" ]]; then gh release delete-asset "$tag" "$name" --yes; fi
-          done <<< "$stale"
-          gh release view "$tag" --json isDraft,targetCommitish,assets > draft.json
-          jq -e --arg sha "$GITHUB_SHA" '
-            .isDraft and .targetCommitish == $sha and
-            ([.assets[].name] | sort) == (["Tenka-x86_64.AppImage", "SHA256SUMS"] | sort)
-          ' draft.json
+            if ! printf '%s\n' "${assets[@]}" | grep -Fxq "$name"; then
+              gh release delete-asset "$tag" "$name" --yes
+            fi
+          done < uploaded
+          gh release view "$tag" --json isDraft,isPrerelease,targetCommitish |
+            jq -e --arg sha "$GITHUB_SHA" '.isDraft and (.isPrerelease | not) and .targetCommitish == $sha'
+          if gh api --silent "repos/$GH_REPO/git/ref/tags/$tag" 2>/dev/null; then
+            echo "The dev draft points to a Git tag." >&2
+            exit 1
+          fi
           mkdir verified
-          gh release download "$tag" --dir verified --pattern Tenka-x86_64.AppImage --pattern SHA256SUMS
+          patterns=()
+          for name in "${assets[@]}"; do patterns+=(--pattern "$name"); done
+          gh release download "$tag" --dir verified "${patterns[@]}"
+          cmp SHA256SUMS verified/SHA256SUMS
           (cd verified && sha256sum --check SHA256SUMS)

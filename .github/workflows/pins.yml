@@ -1,4 +1,4 @@
-name: Update AppImage packaging pins
+name: Update CI and packaging pins
 on:
   schedule:
     - cron: "0 9 * * 5"
@@ -10,38 +10,36 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: tenka-publication
-  cancel-in-progress: false
+  group: tenka-platform-pins
+  queue: max
 
 jobs:
   pins:
-    runs-on: ubuntu-24.04
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: deps
-          path: deps-source
-      - name: Update verified packaging downloads
-        working-directory: deps-source
+          ref: main
+      - name: Update verified platform versions and packaging downloads
         run: |
           set -euo pipefail
-          python3 ../packaging/update-appimage-pins.py
-          if git diff --quiet -- packaging/appimage-pins.env; then exit 0; fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          python3 .github/scripts/update-platform-pins.py
+          python3 .github/scripts/update-appimage-pins.py
+          if git diff --quiet; then exit 0; fi
           base=$(git rev-parse HEAD)
           branch="tenka-ci/pins-$base"
-          if gh pr list --base deps --head "$branch" --state open --json number --jq 'length > 0' | grep -qx true; then
-            gh workflow run dependabot-queue.yml --ref main
-            exit 0
+          if ! gh pr list --base main --head "$branch" --state open --json number --jq '.[].number' | grep -q .; then
+            git add .github/workflows .github/actions/build/action.yml .github/flatpak .github/scripts/appimage-pins.env
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m 'Update CI platform and packaging pins'
+            git push origin "HEAD:refs/heads/$branch"
+            gh pr create --base main --head "$branch" --title 'Update CI platform and packaging pins' \
+              --body 'Update platform versions and verified download digests from their official sources.'
           fi
-          git add packaging/appimage-pins.env
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-              commit -m 'Update verified AppImage tools'
-          git push origin "HEAD:refs/heads/$branch"
-          gh pr create --base deps --head "$branch" --title 'Update verified AppImage tools' \
-            --body 'Update release pins and SHA-256 digests from their official repositories.'
           gh workflow run dependabot-queue.yml --ref main

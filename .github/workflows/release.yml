@@ -1,54 +1,23 @@
-name: Stable release
+name: Stable feature release
 on:
   push:
     branches: [main]
 
-permissions:
-  contents: write
-  actions: write
+permissions: {}
 
 concurrency:
   group: tenka-publication
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   release:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 75
-    env:
-      GH_TOKEN: ${{ github.token }}
-    outputs:
-      version: ${{ steps.prepare.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Prepare version
-        id: prepare
-        run: bash packaging/release.sh prepare stable
-      - uses: ./.github/actions/build
-        if: steps.prepare.outputs.version != ''
-        with:
-          channel: stable
-      - name: Publish and verify stable AppImage
-        if: steps.prepare.outputs.version != ''
-        env:
-          VERSION: ${{ steps.prepare.outputs.version }}
-        run: bash packaging/release.sh publish stable "$VERSION"
-      - name: Sync the released version to dev and refresh its draft
-        if: steps.prepare.outputs.version != ''
-        run: |
-          bash packaging/release.sh sync dev
-          gh workflow run dev.yml --ref dev
-      - name: Sync main into deps
-        if: ${{ !cancelled() }}
-        run: bash packaging/release.sh sync deps
-
-  channel:
-    needs: release
-    if: needs.release.outputs.version != ''
-    uses: ./.github/workflows/pages.yml
+    uses: ./.github/workflows/stable.yml
+    with:
+      mode: feature
+    secrets:
+      FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
     permissions:
-      contents: read
+      actions: write
+      contents: write
       id-token: write
       pages: write
