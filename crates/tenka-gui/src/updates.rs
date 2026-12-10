@@ -84,13 +84,17 @@ fn check() -> Result<ReleaseStatus, Failure> {
 
 fn compare_release(release: Release, current: &Version) -> Result<ReleaseStatus, Failure> {
     let tag = release.tag_name;
-    let latest = Version::parse(tag.strip_prefix('v').unwrap_or(&tag))
-        .ok()
-        .filter(|version| !release.draft && !release.prerelease && version.pre.is_empty())
-        .ok_or_else(|| Failure {
-            label: 161,
-            detail: tag.clone(),
+    let latest =
+        Version::parse(tag.strip_prefix('v').unwrap_or(&tag)).map_err(|error| Failure {
+            label: 205,
+            detail: format!("{tag}: {error}"),
         })?;
+    if release.draft || release.prerelease || !latest.pre.is_empty() {
+        return Err(Failure {
+            label: 206,
+            detail: tag,
+        });
+    }
     Ok(if latest.cmp_precedence(current).is_gt() {
         ReleaseStatus::Available(tag)
     } else {

@@ -51,7 +51,14 @@ fn app_title(uppercase: bool) -> &'static str {
     if uppercase { "TENKA" } else { "Tenka" }
 }
 
-fn main() -> eframe::Result {
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("[E209] Could not start Tenka: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> eframe::Result {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
     match command.as_deref().and_then(OsStr::to_str) {
@@ -1298,6 +1305,8 @@ impl eframe::App for Tenka {
             self.folder_failure = result.err();
             self.folder_request = None;
         }
+        let previous_language = self.language.clone();
+        let previous_theme = self.theme;
         self.header(ui);
         if !self.queue.is_empty() {
             self.footer(ui);
@@ -1316,9 +1325,16 @@ impl eframe::App for Tenka {
         let uppercase = self.window_size.uppercase_title();
         if uppercase != previous_title {
             context.send_viewport_cmd(egui::ViewportCommand::Title(app_title(uppercase).into()));
+        }
+        if uppercase != previous_title
+            || self.language != previous_language
+            || self.theme != previous_theme
+        {
+            let theme = theme_name(self.theme);
+            let case = comparison::title_case_code(uppercase);
             for child in &mut self.comparison_windows {
                 if let Some(input) = &mut child.stdin {
-                    let _ = input.write_all(comparison::title_case_code(uppercase).as_bytes());
+                    let _ = writeln!(input, "{} {theme} {case}", self.language);
                 }
             }
         }

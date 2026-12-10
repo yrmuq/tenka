@@ -42,7 +42,7 @@ struct Command {
 }
 
 impl Command {
-    fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Self>, String> {
+    fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Self>, (u16, String)> {
         let mut source = None;
         let mut output = None;
         let mut options = Options::default();
@@ -56,14 +56,14 @@ impl Command {
                         args.next()
                             .filter(|path| !path.is_empty())
                             .filter(|path| !path.to_string_lossy().starts_with('-'))
-                            .ok_or("Expected a directory after --output")?,
+                            .ok_or_else(|| (220, "Expected a directory after --output".into()))?,
                     ));
                 }
                 Some("--format") => {
                     options.format = match args.next().as_deref().and_then(|value| value.to_str()) {
                         Some("jxl") => OutputFormat::JpegXl,
                         Some("webp") => OutputFormat::Webp,
-                        _ => return Err("Expected jxl or webp after --format".into()),
+                        _ => return Err((221, "Expected jxl or webp after --format".into())),
                     };
                 }
                 Some("--mode") => {
@@ -71,22 +71,27 @@ impl Command {
                         Some("best") => OptimizationMode::Best,
                         Some("balance") => OptimizationMode::Balance,
                         Some("cheap") => OptimizationMode::Cheap,
-                        _ => return Err("Expected best, balance, or cheap after --mode".into()),
+                        _ => {
+                            return Err((
+                                222,
+                                "Expected best, balance, or cheap after --mode".into(),
+                            ));
+                        }
                     };
                 }
                 Some("--delete-source") => source_policy = SourcePolicy::DeleteAfterSave,
                 Some(flag) if flag.starts_with('-') => {
-                    return Err(format!("Unknown option {flag}"));
+                    return Err((223, format!("Unknown option {flag}")));
                 }
                 _ if source.is_none() && !argument.is_empty() => {
                     source = Some(PathBuf::from(argument));
                 }
-                _ => return Err("Expected one source file or folder".into()),
+                _ => return Err((224, "Expected one source file or folder".into())),
             }
         }
         Ok(Some(Self {
-            source: source.ok_or("Expected a source file or folder")?,
-            output: output.ok_or("Expected --output <directory>")?,
+            source: source.ok_or_else(|| (225, "Expected a source file or folder".into()))?,
+            output: output.ok_or_else(|| (226, "Expected --output <directory>".into()))?,
             options,
             mode,
             source_policy,
@@ -98,8 +103,13 @@ impl Command {
         cancelled: &AtomicBool,
         mut progress: impl FnMut(FolderProgress<'_>),
     ) -> Result<FolderReport, Value> {
-        let metadata = fs::metadata(&self.source)
-            .map_err(|error| problem("open_source", error.to_string()))?;
+        let metadata = fs::metadata(&self.source).map_err(|error| {
+            problem(
+                227,
+                "open_source",
+                format!("Could not inspect the source path: {error}"),
+            )
+        })?;
         if metadata.is_dir() {
             return convert_folder(
                 &self.source,
@@ -111,15 +121,16 @@ impl Command {
                 progress,
             )
             .map_err(|error| {
-                let code = match error {
-                    FolderError::Source(_) => "open_source_folder",
-                    FolderError::Destination(_) => "open_output_folder",
+                let (id, code) = match error {
+                    FolderError::Source(_) => (145, "open_source_folder"),
+                    FolderError::Destination(_) => (229, "open_output_folder"),
                 };
-                problem(code, error_message(&error))
+                problem(id, code, error_message(&error))
             });
         }
         if !metadata.is_file() {
             return Err(problem(
+                228,
                 "invalid_source",
                 "Expected a regular file or directory",
             ));
@@ -170,16 +181,27 @@ pub fn run(args: impl Iterator<Item = OsString>) -> i32 {
         Ok(Some(command)) => {
             match ctrlc::set_handler(|| CANCELLED.store(true, Ordering::Relaxed)) {
                 Ok(()) => run_conversion(command),
-                Err(error) => (1, fatal(problem("signal_handler", error.to_string()))),
+                Err(error) => (
+                    1,
+                    fatal(problem(
+                        230,
+                        "signal_handler",
+                        format!("Could not register the cancellation handler: {error}"),
+                    )),
+                ),
             }
         }
         Ok(None) => {
             print_help();
             return 0;
         }
-        Err(error) => (2, fatal(problem("invalid_arguments", error))),
+        Err((id, message)) => (2, fatal(problem(id, "invalid_arguments", message))),
     };
-    if write_json(&mut io::stdout().lock(), &value).is_err() {
+    if let Err(error) = write_json(&mut io::stdout().lock(), &value) {
+        let _ = writeln!(
+            io::stderr(),
+            "[E236] Could not write the final JSON report: {error}"
+        );
         return 1;
     }
     code
@@ -187,9 +209,15 @@ pub fn run(args: impl Iterator<Item = OsString>) -> i32 {
 
 fn run_conversion(command: Command) -> (i32, Value) {
     let mut stderr = io::stderr().lock();
+    let mut progress_error = None;
     let report = command.convert(&CANCELLED, |event| {
-        let _ = write_json(&mut stderr, &progress_json(event));
+        if progress_error.is_none() {
+            progress_error = write_json(&mut stderr, &progress_json(event)).err();
+        }
     });
+    if let Some(error) = progress_error {
+        let _ = writeln!(stderr, "[E237] Could not write JSON progress: {error}");
+    }
     let report = match report {
         Ok(report) => report,
         Err(error) => return (1, fatal(error)),
@@ -218,15 +246,15 @@ fn run_conversion(command: Command) -> (i32, Value) {
                     SourceStatus::KeptAfterCancellation => ("kept_after_cancellation", None),
                     SourceStatus::DeletionFailed(error) => {
                         deletion_failed += 1;
-                        let code = match error {
-                            RemoveError::SyncDirectory(_) => "sync_output_directory",
-                            RemoveError::CheckSource(_) => "check_source_before_deletion",
-                            RemoveError::ChangedSource => "source_changed",
-                            RemoveError::Delete(_) => "delete_source",
+                        let (id, code) = match error {
+                            RemoveError::SyncDirectory(_) => (231, "sync_output_directory"),
+                            RemoveError::CheckSource(_) => (232, "check_source_before_deletion"),
+                            RemoveError::ChangedSource => (233, "source_changed"),
+                            RemoveError::Delete(_) => (234, "delete_source"),
                         };
                         (
                             "deletion_failed",
-                            Some(problem(code, error_message(&error))),
+                            Some(problem(id, code, error_message(&error))),
                         )
                     }
                 };
@@ -260,7 +288,7 @@ fn run_conversion(command: Command) -> (i32, Value) {
         .map(|error| {
             json!({
                 "path": error.path.to_string_lossy(),
-                "error": problem("read_folder_entry", error.error.to_string()),
+                "error": problem(235, "read_folder_entry", format!("Could not read the source folder entry: {}", error.error)),
             })
         })
         .collect();
@@ -316,31 +344,29 @@ fn progress_json(event: FolderProgress<'_>) -> Value {
 }
 
 fn file_error(error: &FileError) -> Value {
-    let code = match error {
+    let (id, code) = match error {
         FileError::Conversion(error) => {
-            return problem(
-                format!("E{}", codec_error_label(error)),
-                error_message(error),
-            );
+            let id = codec_error_label(error);
+            return problem(id, format!("E{id}"), error_message(error));
         }
-        FileError::Read(_) => "read_source",
+        FileError::Read(_) => (59, "read_source"),
         FileError::Destination(error) => match error
             .get_ref()
             .and_then(|inner| inner.downcast_ref::<SubfolderError>())
         {
-            Some(SubfolderError::InvalidRelativePath(_)) => "invalid_relative_path",
-            Some(SubfolderError::Create { .. }) => "create_output_subfolder",
-            None => "create_output_folder",
+            Some(SubfolderError::InvalidRelativePath(_)) => (146, "invalid_relative_path"),
+            Some(SubfolderError::Create { .. }) => (147, "create_output_subfolder"),
+            None => (229, "create_output_folder"),
         },
         FileError::Save(error) => match error {
-            SaveError::MissingFileStem => "missing_file_stem",
-            SaveError::Create(_) => "create_temp_output",
-            SaveError::Write(_) => "write_output",
-            SaveError::Publish(_) => "publish_output",
-            SaveError::NameExhausted(_) => "output_names_exhausted",
+            SaveError::MissingFileStem => (95, "missing_file_stem"),
+            SaveError::Create(_) => (96, "create_temp_output"),
+            SaveError::Write(_) => (97, "write_output"),
+            SaveError::Publish(_) => (60, "publish_output"),
+            SaveError::NameExhausted(_) => (98, "output_names_exhausted"),
         },
     };
-    problem(code, error_message(error))
+    problem(id, code, error_message(error))
 }
 
 fn error_message(error: &dyn Error) -> String {
@@ -355,8 +381,8 @@ fn fatal(error: Value) -> Value {
     json!({"status": "failed", "error": error})
 }
 
-fn problem(code: impl Into<String>, message: impl Into<String>) -> Value {
-    json!({"code": code.into(), "message": message.into()})
+fn problem(id: u16, code: impl Into<String>, message: impl Into<String>) -> Value {
+    json!({"error_id": format!("E{id}"), "code": code.into(), "message": message.into()})
 }
 
 fn write_json(writer: &mut impl Write, value: &Value) -> io::Result<()> {
