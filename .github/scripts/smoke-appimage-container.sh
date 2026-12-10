@@ -9,7 +9,7 @@ case "$1" in
             weston xauth xdotool xvfb
         ;;
     fedora)
-        dnf install -y mesa-dri-drivers libglvnd-egl libglvnd-glx libwayland-client libX11 libXcursor \
+        dnf install -y diffutils mesa-dri-drivers libglvnd-egl libglvnd-glx libwayland-client libX11 libXcursor \
             libXi libXrandr fontconfig dejavu-sans-fonts weston xorg-x11-server-Xvfb xorg-x11-xauth xdotool
         ;;
     *) exit 2 ;;

@@ -1,0 +1,47 @@
+name: Verify stable AppImage updates in Gear Lever
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tenka-gear-lever
+  queue: max
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify that the previous stable AppImage updates to GitHub Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest")
+          export EXPECTED_DIGEST
+          EXPECTED_DIGEST=$(jq -er '.assets[] | select(.name == "Tenka-x86_64.AppImage") | .digest | sub("^sha256:"; "")' <<< "$latest")
+          latest_tag=$(jq -er .tag_name <<< "$latest")
+          previous=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '
+            .[] | select(.draft == false and .prerelease == false and any(.assets[]; .name == "Tenka-x86_64.AppImage" and .digest != null))
+            | [.tag_name,.published_at] | @tsv
+          ' | awk -v latest="$latest_tag" '$1 != latest' | sort -rk2 | sed -n '1{s/[^[:alnum:].-].*//;p;}')
+          if [[ -z "$previous" ]]; then
+            echo 'There is no previous stable AppImage to update.'
+            exit 0
+          fi
+          work="$RUNNER_TEMP/tenka-gear-lever"
+          mkdir -p "$work"
+          gh release download "$previous" --dir "$work" --pattern Tenka-x86_64.AppImage --pattern SHA256SUMS
+          (cd "$work" && awk '$2 == "Tenka-x86_64.AppImage"' SHA256SUMS | sha256sum --check)
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dbus-x11 flatpak libegl1 libgl1-mesa-dri libglx-mesa0 weston xauth xdotool xvfb
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive -y flathub it.mijorus.gearlever
+          dbus-run-session -- xvfb-run -a bash .github/scripts/gear-lever.sh "$work/Tenka-x86_64.AppImage"

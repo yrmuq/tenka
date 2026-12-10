@@ -20,6 +20,7 @@ jobs:
     outputs:
       source: ${{ steps.plan.outputs.source }}
       version: ${{ steps.plan.outputs.version }}
+      resume: ${{ steps.plan.outputs.resume }}
       release_date: ${{ steps.plan.outputs.release_date }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -73,6 +74,7 @@ jobs:
         with:
           name: ${{ matrix.format }}-${{ needs.plan.outputs.source }}-${{ needs.plan.outputs.version }}
           path: dist/
+          overwrite: true
           if-no-files-found: error
 
   pages:
@@ -117,17 +119,45 @@ jobs:
               "https://yrmuq.github.io/tenka/$id.flatpakref" --output "$id.flatpakref"
             grep -Fx "Name=$id" "$id.flatpakref"
             grep -Fx 'Branch=stable' "$id.flatpakref"
+            grep -Fx 'SuggestRemoteName=tenka' "$id.flatpakref"
+            grep -Fx 'RuntimeRepo=https://flathub.org/repo/flathub.flatpakrepo' "$id.flatpakref"
             grep -Fx 'Url=https://yrmuq.github.io/tenka/flatpak' "$id.flatpakref"
             grep -Fx "GPGKey=$(cat "../.github/flatpak/signing-key.base64")" "$id.flatpakref"
             sha256sum Tenka-x86_64.AppImage Tenka-x86_64.AppImage.zsync "$id.flatpakref" > SHA256SUMS
           )
           python3 .github/scripts/release.py publish "$MODE" "$SOURCE_SHA" "$VERSION" "$RELEASE_DATE" dist
 
+  resume:
+    needs: plan
+    if: needs.plan.outputs.resume != '' && github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Finish synchronization after a publication retry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode }}
+          VERSION: ${{ needs.plan.outputs.resume }}
+          RELEASE_DATE: ${{ needs.plan.outputs.release_date }}
+        run: python3 .github/scripts/release.py finalize "$MODE" "$VERSION" "$RELEASE_DATE"
+
   sync:
-    needs: publish
+    needs: [publish, resume]
+    if: ${{ !cancelled() && (needs.publish.result == 'success' || needs.resume.result == 'success') }}
     uses: ./.github/workflows/sync.yml
     with:
       refresh: true
     permissions:
       actions: write
       contents: write
+
+  verify-update:
+    needs: [publish, resume]
+    if: ${{ !cancelled() && (needs.publish.result == 'success' || needs.resume.result == 'success') }}
+    uses: ./.github/workflows/gear-lever.yml
+    permissions:
+      contents: read

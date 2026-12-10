@@ -10,6 +10,8 @@ has_program_changes() {
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    git cat-file -e "$1^{commit}"
+    git cat-file -e "$2^{commit}"
     if has_program_changes "$1" "$2"; then
         echo 'program=true' >> "$GITHUB_OUTPUT"
     else

@@ -99,6 +99,7 @@ jobs:
         with:
           name: appimage-${{ github.sha }}
           path: dist/
+          overwrite: true
           if-no-files-found: error
 
   flatpak:
@@ -120,6 +121,7 @@ jobs:
         with:
           name: flatpak-${{ github.sha }}
           path: dist/
+          overwrite: true
           if-no-files-found: error
 
   draft:
