@@ -141,6 +141,8 @@ def plan(mode):
         tag = f"v{major}.{minor + 1}.0"
         if tag in stable:
             print(f"{tag} was already published.")
+            if latest == tag and git("rev-parse", f"{tag}^") == source:
+                emit(resume=tag[1:], release_date=git("show", "-s", "--format=%cs", source))
             return
         base = latest or parents[1]
         if not changed(base, source):
@@ -182,6 +184,8 @@ def plan(mode):
     published = f"{PUBLISHED}/{cutoff:%Y-%m-%d}/{tag}"
     if published in records or tag in stable:
         print(f"The cutoff at {cutoff.isoformat()} was already published as {tag}.")
+        if latest == tag:
+            emit(resume=tag[1:], release_date=cutoff.date().isoformat())
         return
     base = latest or git("rev-list", "--max-parents=0", source).splitlines()[0]
     if not changed(base, source):
@@ -270,8 +274,16 @@ def publish(mode, source, version, release_date, directory):
         command("gh", "release", "edit", tag, "--draft=false", "--latest")
     if api("releases/latest")["tag_name"] != tag:
         raise ValueError("The release did not become GitHub Latest")
+    finalize(mode, version, release_date)
+
+
+def finalize(mode, version, release_date):
+    tag = f"v{version}"
+    git("fetch", "origin", "main", "--tags")
+    if api("releases/latest")["tag_name"] != tag:
+        raise ValueError(f"{tag} is no longer GitHub Latest")
     if mode == "weekly":
-        git("push", "origin", f"{target}:refs/tags/{PUBLISHED}/{release_date}/{tag}")
+        git("push", "origin", f"{tag}^{{commit}}:refs/tags/{PUBLISHED}/{release_date}/{tag}")
     mark_flatpak_published(version)
 
 
@@ -302,5 +314,7 @@ if __name__ == "__main__":
         set_version(*args)
     elif operation == "publish":
         publish(*args)
+    elif operation == "finalize":
+        finalize(*args)
     else:
         raise ValueError(f"Unknown release operation {operation}")

@@ -17,16 +17,16 @@ trap cleanup EXIT
 export LIBGL_ALWAYS_SOFTWARE=1
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$work}"
 if [[ "$package" == appimage ]]; then
-    export XDG_DATA_HOME="$work/data"
+    export XDG_DATA_HOME="${XDG_DATA_HOME:-$work/data}"
 fi
 unset WAYLAND_DISPLAY WAYLAND_SOCKET
 run_tenka() {
     if [[ "$package" == appimage ]]; then
-        "$asset" --appimage-extract-and-run "$@"
+        exec "$asset" --appimage-extract-and-run "$@"
     else
         local socket_opt=--nosocket=wayland
         if [[ "$session" == wayland ]]; then socket_opt=--nosocket=x11; fi
-        flatpak run --user "$socket_opt" --env=LIBGL_ALWAYS_SOFTWARE=1 \
+        exec flatpak run --user "$socket_opt" --env=LIBGL_ALWAYS_SOFTWARE=1 \
             --env=WAYLAND_DEBUG="${WAYLAND_DEBUG:-}" "$asset" "$@"
     fi
 }

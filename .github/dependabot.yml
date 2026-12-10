@@ -7,10 +7,23 @@ updates:
       interval: cron
       cronjob: "0 9 * * 5"
       timezone: Etc/UTC
-    open-pull-requests-limit: 1
     groups:
       rust:
+        applies-to: version-updates
         patterns: ["*"]
+        update-types: [minor, patch]
+      rust-major:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [major]
+      rust-security:
+        applies-to: security-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
+      rust-security-major:
+        applies-to: security-updates
+        patterns: ["*"]
+        update-types: [major]
   - package-ecosystem: github-actions
     directories:
       - /
@@ -20,7 +33,20 @@ updates:
       interval: cron
       cronjob: "0 9 * * 5"
       timezone: Etc/UTC
-    open-pull-requests-limit: 1
     groups:
       actions:
+        applies-to: version-updates
         patterns: ["*"]
+        update-types: [minor, patch]
+      actions-major:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [major]
+      actions-security:
+        applies-to: security-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
+      actions-security-major:
+        applies-to: security-updates
+        patterns: ["*"]
+        update-types: [major]
