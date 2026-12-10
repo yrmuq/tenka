@@ -15,6 +15,10 @@ cleanup() {
 trap cleanup EXIT
 
 export LIBGL_ALWAYS_SOFTWARE=1
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$work}"
+if [[ "$package" == appimage ]]; then
+    export XDG_DATA_HOME="$work/data"
+fi
 unset WAYLAND_DISPLAY WAYLAND_SOCKET
 run_tenka() {
     if [[ "$package" == appimage ]]; then
@@ -49,7 +53,6 @@ case "$session" in
         ;;
     wayland)
         # Weston uses the virtual X server, while the app only receives the Wayland socket.
-        export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$work}"
         export WAYLAND_DISPLAY=wayland-tenka
         weston --backend=x11 --socket="$WAYLAND_DISPLAY" --no-config --idle-time=0 \
             --width=1024 --height=768 --log="$work/weston.log" &
@@ -72,6 +75,11 @@ case "$session" in
             wait "$app" || true
             app=
         done
+        if [[ "$package" == appimage ]]; then
+            icon="$XDG_DATA_HOME/io.github.yrmuq.tenka/window-icon.png"
+            grep -Fx "Icon=$icon" "$XDG_DATA_HOME/applications/io.github.yrmuq.tenka.desktop"
+            cmp "$icon" assets/io.github.yrmuq.tenka.png
+        fi
         ;;
     *) exit 2 ;;
 esac

@@ -249,15 +249,16 @@ def publish(mode, source, version, release_date, directory):
     subprocess.run(["sha256sum", "--check", "SHA256SUMS"], cwd=path, check=True)
 
     target = retain_and_stamp_main(mode, source, tag, release_date)
-    view = ["gh", "release", "view", tag, "--json", "isDraft,isPrerelease,tagName,targetCommitish,assets"]
-    if tag not in {row["tag_name"] for row in rows("releases?per_page=100")}:
+    release_path = "releases?per_page=100"
+    if tag not in {row["tag_name"] for row in rows(release_path)}:
         command("gh", "release", "create", tag, "--target", target, "--verify-tag",
                 "--title", f"Tenka {tag}", "--generate-notes", "--draft")
-    if json.loads(command(*view))["isDraft"]:
+    release = next(row for row in rows(release_path) if row["tag_name"] == tag)
+    if release["draft"]:
         command("gh", "release", "upload", tag, "--clobber", *(str(path / name) for name in sorted(assets)))
 
-    release = json.loads(command(*view))
-    if release["isPrerelease"] or release["targetCommitish"] != target:
+    release = api(f"releases/{release['id']}")
+    if release["prerelease"] or release["target_commitish"] != target:
         raise ValueError("Unexpected release source or channel")
     hashes = dict(line.split()[::-1] for line in (path / "SHA256SUMS").read_text().splitlines())
     hashes["SHA256SUMS"] = command("sha256sum", str(path / "SHA256SUMS")).split()[0]
@@ -265,12 +266,32 @@ def publish(mode, source, version, release_date, directory):
         name: f"sha256:{checksum}" for name, checksum in hashes.items()
     }:
         raise ValueError("Published asset names or digests do not match the verified build")
-    if release["isDraft"]:
+    if release["draft"]:
         command("gh", "release", "edit", tag, "--draft=false", "--latest")
     if api("releases/latest")["tag_name"] != tag:
         raise ValueError("The release did not become GitHub Latest")
     if mode == "weekly":
         git("push", "origin", f"{target}:refs/tags/{PUBLISHED}/{release_date}/{tag}")
+    mark_flatpak_published(version)
+
+
+def mark_flatpak_published(version):
+    git("fetch", "origin", "main")
+    git("switch", "--detach", "origin/main")
+    if git("show", "HEAD:VERSION") != version:
+        raise ValueError("main no longer tracks the just-published stable release")
+    readme = Path("README.md")
+    text = readme.read_text()
+    supported = text.replace("| Flatpak | ❌ | ❌ |", "| Flatpak | ✅ | ❌ |", 1)
+    supported = supported.replace("| Flatpak | ❌ | ❌ |", "| Flatpak | ✅ | ✅ |", 1)
+    if supported == text:
+        return
+    readme.write_text(supported)
+    git("add", "README.md")
+    git("-c", "user.name=github-actions[bot]", "-c",
+        "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+        "commit", "-m", "Add verified Flatpak support to the README")
+    git("push", "origin", f"HEAD:{MAIN}")
 
 
 if __name__ == "__main__":

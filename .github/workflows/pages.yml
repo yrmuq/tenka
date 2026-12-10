@@ -41,7 +41,7 @@ jobs:
           RUNTIME: ${{ inputs.runtime }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends flatpak ostree weston xauth xdotool xvfb
+          sudo apt-get install -y --no-install-recommends flatpak ostree dbus-x11 weston xauth xdotool xvfb
           if [[ -z "$RUNTIME" ]]; then
             bash .github/scripts/flatpak-repo.sh
           else

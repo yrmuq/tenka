@@ -105,5 +105,5 @@ fi
 test "$(flatpak info --user --show-commit "$id")" = "$(ostree --repo="$repo" rev-parse "$app_ref")"
 
 for session in x11 wayland; do
-    xvfb-run -a bash .github/scripts/smoke-desktop.sh flatpak "$id//stable" "$session"
+    dbus-run-session -- xvfb-run -a bash .github/scripts/smoke-desktop.sh flatpak "$id//stable" "$session"
 done

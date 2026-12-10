@@ -8,7 +8,7 @@
 ---
 
 > [!NOTE]
-> Tenka is under active development. Behavior may change, bugs may occur, and saved settings may become outdated.
+> Tenka is under active development. Behavior may change, bugs may occur, and saved settings may become outdated. Use **Reset** in the **Secret menu** to restore window and toolbar defaults.
 
 ---
 
@@ -34,8 +34,6 @@ Tenka is a Linux desktop image converter for JPEG XL and WebP. It uses an egui i
 <details>
 <summary><h2>Controls &amp; Shortcuts</h2></summary>
 
-On Wayland, use **+** to import images. The main window also lets you import folders with **+**.
-
 | Input | Action |
 | --- | --- |
 | Drop files or folders, or select **+** | Add source images to the conversion queue. A folder import includes supported images in its subfolders. |
@@ -57,6 +55,8 @@ On Wayland, use **+** to import images. The main window also lets you import fol
 | Select the globe | Cycle through System, English, and Russian. |
 | Select the T-shirt | Cycle through system appearance, light, and dark. The shirt shows an **A** in system mode. |
 | Select the information icon in the header | Open About to see the installed version, project links, and components. **Check for updates** checks for a newer stable release on GitHub. |
+
+On Wayland, use **+** to import images and folders.
 
 Tenka looks for results smaller than the source and caps the output at the format's lossless size. If no smaller JPEG XL passes the selected mode's quality checks, Tenka saves the smallest acceptable candidate and flags any size increase. WebP conversion skips files without a smaller result. Above 36 megapixels, Best uses reversible JPEG-to-JPEG XL transcoding. Balance and Cheap also test lossy candidates.
 
@@ -80,19 +80,19 @@ The footer estimates the time remaining from the latest ten completed files, usi
 | AppImage | ✅ | ✅ |
 | Flatpak | ❌ | ❌ |
 
-### Release scheme
+### Release Scheme
 
-Stable versions follow `X.Y.0`. Versions `X.Y.Z` with `Z > 0` are automatic dependency prereleases, published on Fridays at 20:00 Moscow time when the dependency branch has new commits. See the [latest stable release](https://github.com/yrmuq/tenka/releases/latest) or the [full release list](https://github.com/yrmuq/tenka/releases).
+Feature releases use `X.Y.0`. Weekly automated dependency and security patch releases use `X.Y.Z`, where `Z > 0`. See the [latest stable release](https://github.com/yrmuq/tenka/releases/latest) or [all releases](https://github.com/yrmuq/tenka/releases).
 
 ### AppImage
 
-Download the x86_64 `.AppImage` from the [stable download page](https://github.com/yrmuq/tenka/releases/latest) or try an [AppImage development build](https://github.com/yrmuq/tenka/actions/workflows/dev.yml). AppImages built from this branch use Ubuntu 24.04 LTS and bundle the XKB libraries for X11. File dialogs use the Linux desktop portal.
+Download the x86_64 `.AppImage` from the [latest stable release](https://github.com/yrmuq/tenka/releases/latest) or [all releases](https://github.com/yrmuq/tenka/releases). Tenka uses a native Wayland or X11 session and the Linux desktop portal for file dialogs.
 
-[Gear Lever](https://flathub.org/apps/it.mijorus.gearlever) can install and integrate the AppImage and apply supported updates. Import only the `.AppImage`. Its embedded update metadata points to `.zsync` data. Stable installations receive newer stable versions. Prerelease installations follow the highest published version and switch to stable when that version is a stable release.
+[Gear Lever](https://flathub.org/apps/it.mijorus.gearlever) can install the AppImage and apply compatible stable updates. Import only the `.AppImage`. Its embedded update information links to the stable `.zsync` data.
 
 ### Flatpak
 
-Flatpak packaging is planned.
+For releases that include Flatpak, open the `.flatpakref` from [GitHub Releases](https://github.com/yrmuq/tenka/releases). It installs Tenka from its signed GitHub Pages repository and obtains the runtime from Flathub. Use `flatpak update` or a software manager such as [Warehouse](https://flathub.org/apps/io.github.flattool.Warehouse) to manage updates.
 
 ### Command-line conversion
 
@@ -110,7 +110,7 @@ Rust integrations can call [`tenka_core::files::convert_folder`](crates/tenka-co
 
 ## License & Attribution
 
-Tenka is distributed under the [GNU General Public License, version 3](LICENSE).
+Tenka is distributed under the [GNU General Public License, version 3](LICENSE). See the [third-party notices](docs/notices.md) included in the packages.
 
 | Component | Upstream | License | Integration Details |
 | --- | --- | --- | --- |

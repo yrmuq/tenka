@@ -12,7 +12,7 @@ runtime=$(grep -E "^runtime-version: '[0-9]+\.[0-9]+'" "$manifest" | cut -d"'" -
 test -n "$runtime"
 
 sudo apt-get update
-sudo apt-get install -y --no-install-recommends flatpak flatpak-builder ostree weston xauth xdotool xvfb
+sudo apt-get install -y --no-install-recommends flatpak flatpak-builder ostree dbus-x11 weston xauth xdotool xvfb
 flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
 flatpak install --user --noninteractive -y flathub \
     "org.freedesktop.Platform//$runtime" "org.freedesktop.Sdk//$runtime" \
@@ -33,6 +33,6 @@ else
 fi
 
 for session in x11 wayland; do
-    xvfb-run -a bash .github/scripts/smoke-desktop.sh flatpak "$id//$branch" "$session"
+    dbus-run-session -- xvfb-run -a bash .github/scripts/smoke-desktop.sh flatpak "$id//$branch" "$session"
 done
 (cd dist && sha256sum Tenka-x86_64.flatpak > SHA256SUMS)
