@@ -72,7 +72,9 @@ jobs:
               --jq '[.workflow_runs[] | select(.display_title | endswith(" + Flatpak") | not)] | length')
             if [[ "$count" != 0 ]]; then
               draft=$(gh api "repos/$GITHUB_REPOSITORY/releases" \
-                --jq '.[] | select(.draft and .tag_name == "dev-draft" and (.assets | length == 2)) | .target_commitish')
+                --jq '.[] | select(.draft and .tag_name == "dev-draft" and [
+                  .assets[] | select(.state == "uploaded" and .digest != null) | .name
+                ] == ["Tenka-x86_64.AppImage"] and (.assets | length == 1)) | .target_commitish')
               if [[ "$draft" == "$GITHUB_SHA" ]]; then exit 0; fi
             fi
           fi
@@ -154,10 +156,9 @@ jobs:
           set -euo pipefail
           cd dist
           sha256sum --check SHA256SUMS
-          assets=(Tenka-x86_64.AppImage SHA256SUMS)
+          assets=(Tenka-x86_64.AppImage)
           if [[ "$INCLUDE_FLATPAK" == true ]]; then
             (cd flatpak && sha256sum --check SHA256SUMS)
-            cat flatpak/SHA256SUMS >> SHA256SUMS
             mv flatpak/Tenka-x86_64.flatpak .
             assets+=(Tenka-x86_64.flatpak)
           fi

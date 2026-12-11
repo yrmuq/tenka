@@ -44,11 +44,17 @@ class ReleasePolicy(unittest.TestCase):
             patch.dict(release.os.environ, {"GITHUB_REPOSITORY": "example/tenka"}),
         ):
             git.return_value.returncode = 2
-            release.dev_draft(source, ".", "SHA256SUMS")
+            release.dev_draft(source, ".", release.APPIMAGE)
 
             self.assertEqual(upload.call_args.args[0], canonical)
             self.assertEqual(api.call_args.args[:5], ("releases/42", "--method", "PATCH", "-f", "tag_name=dev-draft"))
             command.assert_called_once_with("gh", "api", "--method", "DELETE", "repos/example/tenka/releases/43")
+
+    def test_dev_draft_rejects_checksum_sidecars_before_touching_github(self):
+        with patch.object(release, "api") as api:
+            with self.assertRaisesRegex(ValueError, "Unexpected development draft asset set"):
+                release.dev_draft("source", ".", release.APPIMAGE, "SHA256SUMS")
+            api.assert_not_called()
 
     def test_publication_uses_draft_id_and_keeps_verified_assets_on_retry(self):
         names = ("Tenka-x86_64.AppImage", "Tenka-x86_64.AppImage.zsync", "Tenka.flatpakref", "Tenka-x86_64.flatpak")

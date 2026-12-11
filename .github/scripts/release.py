@@ -343,6 +343,8 @@ def is_ci_dev_draft(release):
 
 def dev_draft(source, directory, *names):
     tag = "dev-draft"
+    if set(names) not in ({APPIMAGE}, {APPIMAGE, FLATPAK_BUNDLE}):
+        raise ValueError("Unexpected development draft asset set")
     if api("git/ref/heads/dev")["object"]["sha"] != source:
         print("A newer dev revision is available.")
         return

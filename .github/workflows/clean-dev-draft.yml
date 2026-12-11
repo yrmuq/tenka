@@ -1,0 +1,38 @@
+name: Remove the legacy dev draft checksum
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tenka-dev-draft
+  queue: max
+
+jobs:
+  cleanup:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Remove the checksum from the verified draft
+        run: |
+          set -euo pipefail
+          endpoint="repos/$GITHUB_REPOSITORY/releases/449360405"
+          draft=$(gh api "$endpoint")
+          jq -e '
+            .draft and (.prerelease | not) and .tag_name == "dev-draft" and
+            .target_commitish == "0b59560ec59e0cb97bc41f0fbdceeee6c65e2a2b" and
+            ([.assets[].name] | sort) == ["SHA256SUMS", "Tenka-x86_64.AppImage"] and
+            any(.assets[]; .name == "SHA256SUMS" and .id == 865017037) and
+            any(.assets[]; .name == "Tenka-x86_64.AppImage" and .id == 865017106 and
+              .state == "uploaded" and .digest == "sha256:4cbb3e68352a106a2a604e97c3aa0d8d912a08d4faa092eb635ec5fe7489e1dc")
+          ' <<< "$draft"
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/865017037"
+          gh api "$endpoint" | jq -e --argjson before "$draft" '
+            .draft and (.prerelease | not) and .tag_name == $before.tag_name and
+            .target_commitish == $before.target_commitish and
+            ([.assets[] | [.id, .name, .digest, .state]] ==
+              [$before.assets[] | select(.name == "Tenka-x86_64.AppImage") | [.id, .name, .digest, .state]])
+          '
