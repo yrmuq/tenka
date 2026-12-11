@@ -86,7 +86,7 @@ Feature releases use `X.Y.0`. Weekly automated dependency and security patch rel
 
 ### AppImage
 
-Download the x86_64 `.AppImage` from the [latest stable release](https://github.com/yrmuq/tenka/releases/latest) or [all releases](https://github.com/yrmuq/tenka/releases). Tenka uses a native Wayland or X11 session and the Linux desktop portal for file dialogs.
+Download the x86_64 `.AppImage` from the [latest stable release](https://github.com/yrmuq/tenka/releases/latest) or [all releases](https://github.com/yrmuq/tenka/releases). AppImages built on Ubuntu 26.04 require `glibc` 2.43 or later. Tenka uses a native Wayland or X11 session and the Linux desktop portal for file dialogs.
 
 [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever) can install the AppImage and apply compatible stable updates. Import only the `.AppImage`. Its embedded update information links to the stable `.zsync` data.
 

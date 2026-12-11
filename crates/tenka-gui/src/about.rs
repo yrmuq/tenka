@@ -41,7 +41,7 @@ impl Logo {
         let size = [icon.width as usize, icon.height as usize];
         let pixels = ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
         let mut visible = egui::Rect::NOTHING;
-        for (index, pixel) in pixels.pixels.iter().enumerate() {
+        for (index, pixel) in pixels.pixels().iter().enumerate() {
             if pixel.a() > 0 {
                 visible = visible.union(egui::Rect::from_min_size(
                     egui::pos2((index % size[0]) as f32, (index / size[0]) as f32),
