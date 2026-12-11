@@ -73,12 +73,12 @@ The footer estimates the time remaining from the latest ten completed files, usi
 | Format | x86_64 | arm64 |
 | --- | --- | --- |
 | AppImage | ✅ | ❌ |
-| Flatpak | ❌ | ❌ |
+| Flatpak | ✅ | ❌ |
 
 | Format | Native Wayland | Native X11 |
 | --- | --- | --- |
 | AppImage | ✅ | ✅ |
-| Flatpak | ❌ | ❌ |
+| Flatpak | ✅ | ✅ |
 
 ### Release Scheme
 
