@@ -1,9 +1,11 @@
+import hashlib
 import importlib.util
 import json
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 def load(name):
@@ -21,6 +23,52 @@ dependencies = load("dependency-policy")
 
 
 class ReleasePolicy(unittest.TestCase):
+    def test_publication_uses_draft_id_and_keeps_verified_assets_on_retry(self):
+        names = ("Tenka-x86_64.AppImage", "Tenka-x86_64.AppImage.zsync", "io.github.yrmuq.tenka.flatpakref")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            for name in names:
+                (path / name).write_text(name)
+
+            def digest(name):
+                return hashlib.sha256((path / name).read_bytes()).hexdigest()
+
+            (path / "SHA256SUMS").write_text("".join(f"{digest(name)}  {name}\n" for name in names))
+            names += ("SHA256SUMS",)
+            uploaded = [
+                {"name": name, "state": "uploaded", "digest": f"sha256:{digest(name)}"}
+                for name in names
+            ]
+            draft = {
+                "id": 42, "tag_name": "v0.7.0", "target_commitish": "target",
+                "draft": True, "prerelease": False, "assets": [],
+                "upload_url": "https://uploads.github.com/repos/example/tenka/releases/42/assets{?name,label}",
+            }
+            verified = {**draft, "assets": uploaded}
+            real_command = release.command
+
+            for attempt, existing in (("create", []), ("retry", [{**draft, "assets": uploaded[:1]}])):
+                with (
+                    self.subTest(attempt=attempt),
+                    patch.object(release, "refresh"),
+                    patch.object(release, "retain_and_stamp_main", return_value="target"),
+                    patch.object(release, "rows", return_value=existing) as list_releases,
+                    patch.object(release, "api", side_effect=[verified, {}] if existing else [draft, verified, {}]) as api,
+                    patch.object(release, "finalize") as finalize,
+                    patch.object(release, "command") as command,
+                ):
+                    command.side_effect = lambda *args: real_command(*args) if args[0] == "sha256sum" else ""
+                    release.publish("feature", "source", "0.7.0", "2026-12-11", directory)
+
+                    list_releases.assert_called_once_with("releases?per_page=100")
+                    self.assertEqual(api.call_args_list[-2].args, ("releases/42",))
+                    api.assert_called_with("releases/42", "--method", "PATCH", "-F", "draft=false", "-f", "make_latest=true")
+                    sent = {call.args[4] for call in command.call_args_list if call.args[0] == "gh"}
+                    expected = names[1:] if existing else names
+                    upload = draft["upload_url"].split("{", 1)[0]
+                    self.assertEqual(sent, {f"{upload}?name={name}" for name in expected})
+                    finalize.assert_called_once_with("feature", "0.7.0", "2026-12-11")
+
     def test_late_schedule_keeps_the_friday_snapshot_and_reuses_allocation(self):
         cutoff = release.friday(release.date("2026-12-05T01:00:00Z"))
         history = [

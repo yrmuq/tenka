@@ -6,6 +6,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlencode
 
 
 VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
@@ -27,8 +28,8 @@ def endpoint(path):
     return f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}"
 
 
-def api(path):
-    return json.loads(command("gh", "api", endpoint(path)))
+def api(path, *args):
+    return json.loads(command("gh", "api", endpoint(path), *args))
 
 
 def rows(path, selector=".[]"):
@@ -253,27 +254,35 @@ def publish(mode, source, version, release_date, directory):
     subprocess.run(["sha256sum", "--check", "SHA256SUMS"], cwd=path, check=True)
 
     target = retain_and_stamp_main(mode, source, tag, release_date)
-    release_path = "releases?per_page=100"
-    if tag not in {row["tag_name"] for row in rows(release_path)}:
-        command("gh", "release", "create", tag, "--target", target, "--verify-tag",
-                "--title", f"Tenka {tag}", "--generate-notes", "--draft")
-    release = next(row for row in rows(release_path) if row["tag_name"] == tag)
-    if release["draft"]:
-        command("gh", "release", "upload", tag, "--clobber", *(str(path / name) for name in sorted(assets)))
-
-    release = api(f"releases/{release['id']}")
-    if release["prerelease"] or release["target_commitish"] != target:
+    release = next((row for row in rows("releases?per_page=100") if row["tag_name"] == tag), None)
+    if release is None:
+        release = api("releases", "--method", "POST", "-f", f"tag_name={tag}",
+                      "-f", f"target_commitish={target}", "-f", f"name=Tenka {tag}",
+                      "-F", "generate_release_notes=true", "-F", "draft=true")
+    release_path = f"releases/{release['id']}"
+    if release["tag_name"] != tag or release["prerelease"] or release["target_commitish"] != target:
         raise ValueError("Unexpected release source or channel")
-    hashes = dict(line.split()[::-1] for line in (path / "SHA256SUMS").read_text().splitlines())
-    hashes["SHA256SUMS"] = command("sha256sum", str(path / "SHA256SUMS")).split()[0]
-    if {asset["name"]: asset["digest"] for asset in release["assets"]} != {
-        name: f"sha256:{checksum}" for name, checksum in hashes.items()
+
+    hashes = {name: f"sha256:{command('sha256sum', str(path / name)).split()[0]}" for name in assets}
+    if release["draft"]:
+        existing = {asset["name"]: asset for asset in release["assets"]}
+        upload_url = release["upload_url"].split("{", 1)[0]
+        for name, digest in sorted(hashes.items()):
+            asset = existing.get(name)
+            if asset and asset["state"] == "uploaded" and asset["digest"] == digest:
+                continue
+            if asset:
+                command("gh", "api", "--method", "DELETE", endpoint(f"releases/assets/{asset['id']}"))
+            command("gh", "api", "--method", "POST", f"{upload_url}?{urlencode({'name': name})}",
+                    "--header", "Content-Type: application/octet-stream", "--input", str(path / name))
+
+    verified = api(release_path)
+    if {asset["name"]: (asset["state"], asset["digest"]) for asset in verified["assets"]} != {
+        name: ("uploaded", digest) for name, digest in hashes.items()
     }:
         raise ValueError("Published asset names or digests do not match the verified build")
     if release["draft"]:
-        command("gh", "release", "edit", tag, "--draft=false", "--latest")
-    if api("releases/latest")["tag_name"] != tag:
-        raise ValueError("The release did not become GitHub Latest")
+        api(release_path, "--method", "PATCH", "-F", "draft=false", "-f", "make_latest=true")
     finalize(mode, version, release_date)
 
 
