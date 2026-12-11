@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Read},
+    io::{self, BufRead},
     path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
 };
@@ -30,18 +30,51 @@ fn window_title(catalog: &Catalog, uppercase: bool) -> String {
     format!("{} — {}", app_title(uppercase), catalog.text(99))
 }
 
-fn listen_for_title_changes(context: &Context) -> Receiver<bool> {
+struct Preferences {
+    language: &'static str,
+    theme: ThemePreference,
+    uppercase: bool,
+}
+
+impl Preferences {
+    fn parse(line: &str) -> Option<Self> {
+        let mut fields = line.split_ascii_whitespace();
+        let language = match fields.next()? {
+            "en" => "en",
+            "ru" => "ru",
+            "system" => "system",
+            _ => return None,
+        };
+        let theme = match fields.next()? {
+            "light" => ThemePreference::Light,
+            "dark" => ThemePreference::Dark,
+            "system" => ThemePreference::System,
+            _ => return None,
+        };
+        let uppercase = match fields.next()? {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        fields.next().is_none().then_some(Self {
+            language,
+            theme,
+            uppercase,
+        })
+    }
+}
+
+fn listen_for_preferences(context: &Context) -> Receiver<Preferences> {
     let (send, receive) = mpsc::channel();
     let context = context.clone();
     std::thread::spawn(move || {
-        let mut input = io::stdin().lock();
-        let mut code = [0];
-        while input.read_exact(&mut code).is_ok() {
-            let uppercase = code[0] == b'1';
-            if send.send(uppercase).is_err() {
-                break;
+        for line in io::stdin().lock().lines().map_while(Result::ok) {
+            if let Some(preferences) = Preferences::parse(&line) {
+                if send.send(preferences).is_err() {
+                    break;
+                }
+                context.request_repaint();
             }
-            context.request_repaint();
         }
     });
     receive
@@ -78,7 +111,7 @@ pub fn run(
             crate::theme::apply_light_text_contrast(&creation.egui_ctx);
             let mut comparison = Comparison {
                 catalog,
-                title_changes: title_case.map(|_| listen_for_title_changes(&creation.egui_ctx)),
+                preferences: title_case.map(|_| listen_for_preferences(&creation.egui_ctx)),
                 theme,
                 system_theme: SystemTheme::new(&creation.egui_ctx),
                 images: Vec::new(),
@@ -95,7 +128,7 @@ pub fn run(
 
 struct Comparison {
     catalog: Catalog,
-    title_changes: Option<Receiver<bool>>,
+    preferences: Option<Receiver<Preferences>>,
     theme: ThemePreference,
     system_theme: SystemTheme,
     images: Vec<Entry>,
@@ -168,7 +201,7 @@ impl Comparison {
                 Ok(Err(error)) => EntryView::Failed(error),
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => EntryView::Failed(Failure {
-                    label: 61,
+                    label: 207,
                     detail: String::new(),
                 }),
             };
@@ -333,14 +366,16 @@ impl Comparison {
 impl eframe::App for Comparison {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let context = &ui.ctx().clone();
-        if let Some(uppercase) = self
-            .title_changes
+        if let Some(preferences) = self
+            .preferences
             .as_ref()
             .and_then(|changes| changes.try_iter().last())
         {
+            self.catalog = Catalog::new(preferences.language);
+            self.theme = preferences.theme;
             context.send_viewport_cmd(egui::ViewportCommand::Title(window_title(
                 &self.catalog,
-                uppercase,
+                preferences.uppercase,
             )));
         }
         self.system_theme.apply(context, self.theme);
@@ -439,6 +474,16 @@ impl Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparison_preferences_apply_one_complete_update() {
+        let settings = Preferences::parse("ru dark 1").unwrap();
+        assert_eq!(settings.language, "ru");
+        assert_eq!(settings.theme, ThemePreference::Dark);
+        assert!(settings.uppercase);
+        assert!(Preferences::parse("system light").is_none());
+        assert!(Preferences::parse("en system 0 extra").is_none());
+    }
 
     #[test]
     fn zoom_keeps_the_point_under_the_cursor_and_pan_matches_different_resolutions() {

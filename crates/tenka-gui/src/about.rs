@@ -41,7 +41,7 @@ impl Logo {
         let size = [icon.width as usize, icon.height as usize];
         let pixels = ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
         let mut visible = egui::Rect::NOTHING;
-        for (index, pixel) in pixels.pixels.iter().enumerate() {
+        for (index, pixel) in pixels.pixels().iter().enumerate() {
             if pixel.a() > 0 {
                 visible = visible.union(egui::Rect::from_min_size(
                     egui::pos2((index % size[0]) as f32, (index / size[0]) as f32),
@@ -314,7 +314,6 @@ fn components() -> &'static [Component] {
 }
 
 fn show_components(ui: &mut Ui, catalog: &Catalog, inset: f32) -> TableLayout {
-    let half_row_spacing = ROW_SPACING * 0.5;
     let mut row_dividers = Vec::with_capacity(components().len());
     let grid = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -323,15 +322,16 @@ fn show_components(ui: &mut Ui, catalog: &Catalog, inset: f32) -> TableLayout {
             .num_columns(3)
             .min_col_width(MIN_COLUMN_WIDTH)
             .max_col_width(350.0)
+            .striped(false)
             .spacing(egui::vec2(COLUMN_SPACING, ROW_SPACING))
             .show(ui, |ui| {
-                let top = ui.cursor().top() - half_row_spacing;
+                let top = ui.cursor().top();
                 let first = ui.strong(catalog.text(166));
                 let upstream = ui.strong(catalog.text(167));
                 let details = ui.strong(catalog.text(168));
                 ui.end_row();
                 for component in components() {
-                    row_dividers.push(ui.cursor().top() - half_row_spacing);
+                    row_dividers.push(ui.cursor().top());
                     ui.label(component.name);
                     ui.hyperlink_to(component.upstream, component.url);
                     ui.label(catalog.translate(component.details));
@@ -340,7 +340,7 @@ fn show_components(ui: &mut Ui, catalog: &Catalog, inset: f32) -> TableLayout {
                 (
                     upstream.rect.left() - first.rect.left(),
                     details.rect.left() - first.rect.left(),
-                    top..=ui.cursor().top() - half_row_spacing,
+                    top..=ui.cursor().top(),
                 )
             })
     });

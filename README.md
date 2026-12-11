@@ -86,7 +86,7 @@ Feature releases use `X.Y.0`. Weekly automated dependency and security patch rel
 
 ### AppImage
 
-Download the x86_64 `.AppImage` from the [latest stable release](https://github.com/yrmuq/tenka/releases/latest) or [all releases](https://github.com/yrmuq/tenka/releases). Tenka uses a native Wayland or X11 session and the Linux desktop portal for file dialogs.
+Download the x86_64 `.AppImage` from the [latest stable release](https://github.com/yrmuq/tenka/releases/latest) or [all releases](https://github.com/yrmuq/tenka/releases). AppImages built on Ubuntu 26.04 require `glibc` 2.43 or later. Tenka uses a native Wayland or X11 session and the Linux desktop portal for file dialogs.
 
 [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever) can install the AppImage and apply compatible stable updates. Import only the `.AppImage`. Its embedded update information links to the stable `.zsync` data.
 
@@ -102,7 +102,7 @@ For releases that include Flatpak, open the `.flatpakref` from [GitHub Releases]
 
 Pass a file or a folder. A folder is scanned recursively for JPEG, PNG, and WebP. Its relative paths are preserved, so `Photos/2024/image.png` becomes `Converted/2024/image.jxl`. The defaults are `--format jxl --mode best`. Use `--delete-source` to delete each original after its output is saved.
 
-Standard output contains one JSON report with counts, input and output sizes for saved images, and each file's result or error. Standard error carries newline-delimited JSON progress events. Exit codes are `0` for completion, `1` when any operation failed, `2` for invalid arguments, and `130` for cancellation. Ctrl+C returns the results already recorded.
+Standard output contains one JSON report with counts, input and output sizes for saved images, and each file's result or error. Standard error carries newline-delimited JSON progress events. Exit codes are `0` for completion, `1` when any operation failed, `2` for invalid arguments, and `130` for cancellation. Ctrl+C returns the results already recorded. See the [error registry](docs/errors.md) for diagnostic IDs.
 
 Rust integrations can call [`tenka_core::files::convert_folder`](crates/tenka-core/src/files/folders.rs) with a progress callback or [`convert_file`](crates/tenka-core/src/files.rs) for a single image.
 

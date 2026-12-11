@@ -32,9 +32,8 @@ impl Catalog {
             installed
         };
         for (id, original, translation) in entries(selected) {
-            // Catalog labels are plain strings.
             if !translation.is_empty()
-                && !translation.contains(['{', '}'])
+                && matching_placeholders(original, translation)
                 && english.get(&id) == Some(&original)
             {
                 english.insert(id, translation);
@@ -108,6 +107,39 @@ fn entries(catalog: &'static str) -> impl Iterator<Item = (u16, &'static str, &'
         })
 }
 
+fn matching_placeholders(original: &str, translation: &str) -> bool {
+    fn placeholders(mut text: &str) -> Option<(Vec<&str>, Vec<&str>)> {
+        let mut positional = Vec::new();
+        let mut named = Vec::new();
+        while let Some(index) = text.find(['{', '}']) {
+            let opening = text.as_bytes()[index] == b'{';
+            text = &text[index + 1..];
+            if let Some(after) = text.strip_prefix(if opening { '{' } else { '}' }) {
+                text = after;
+                continue;
+            }
+            if !opening {
+                return None;
+            }
+            let (field, after) = text.split_once('}')?;
+            let name = field.split_once(':').map_or(field, |(name, _)| name);
+            if field.contains('{') {
+                return None;
+            }
+            if name.is_empty() {
+                positional.push(field);
+            } else {
+                named.push(field);
+            }
+            text = after;
+        }
+        named.sort_unstable();
+        Some((positional, named))
+    }
+
+    placeholders(original).is_some_and(|expected| placeholders(translation) == Some(expected))
+}
+
 fn system_language() -> &'static str {
     for key in ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(value) = env::var(key) {
@@ -137,6 +169,19 @@ mod tests {
             .collect();
         assert_eq!(english, russian);
         assert_eq!(Catalog::new("ru").text(22), "Конвертировать");
+    }
+
+    #[test]
+    fn translations_preserve_placeholder_arguments_and_formats() {
+        assert!(matching_placeholders(
+            "{file} {0:.2} {{example}}",
+            "{0:.2} — {file}"
+        ));
+        assert!(!matching_placeholders("{file}", "{path}"));
+        assert!(!matching_placeholders("{0:.2}", "{1:.2}"));
+        assert!(!matching_placeholders("{0:.2}", "{0:.1}"));
+        assert!(!matching_placeholders("{:x} {:.2}", "{:.2} {:x}"));
+        assert!(!matching_placeholders("Input", "{"));
     }
 
     #[test]
