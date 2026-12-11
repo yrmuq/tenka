@@ -20,8 +20,11 @@
 - `crates/tenka-gui/src/window_icon.rs` provides desktop icon metadata for standalone AppImages on Wayland.
 - `crates/tenka-gui/src/icons.rs` draws the language, appearance, and comparison buttons.
 - `crates/tenka-gui/src/file_drop.rs` reads dropped file paths from egui for both windows.
-- `packaging/` builds the AppImage, bundles language catalogs and X11 libraries, and prepares channel-specific update metadata. The shared build action tests the workspace and starts the AppImage on X11 and Wayland.
-- `.github/workflows/dev.yml` updates the development draft. `.github/workflows/release.yml` publishes stable AppImages and syncs the version to dev.
-- `.github/dependabot.yml` and the pins workflow create dependency PRs. The queue and checks workflows build and scan the exact merge snapshot before integrating it into deps.
-- `trivy.yml` runs read-only PR, manual and exact-SHA pre-release scans using the official Trivy Action. `trivy-scheduled.yml` scans deps weekly and routes verified fixes and obsolete waiver removals through dependency PRs.
-- The deps workflow reads the Friday cutoff from repository activity and publishes verified prereleases. The Pages workflow maintains the prerelease update channel.
+- `packaging/` contains the Linux desktop entry used by both package formats.
+- `.github/actions/build/action.yml` verifies the workspace, builds the AppImage, and runs its native Linux startup checks.
+- `.github/flatpak/` defines Flatpak metadata, the Flathub runtime, and the public signing key for Tenka's GitHub Pages repository.
+- `.github/workflows/dev.yml` updates the development draft, with Flatpak available for manual test builds.
+- `.github/workflows/release.yml` and `.github/workflows/weekly.yml` select feature and weekly patch releases. The shared stable workflow builds both packages, deploys the signed Flatpak repository, and publishes GitHub Latest.
+- `.github/workflows/sync.yml` integrates main into dev and queues validation for the exact updated revision.
+- `.github/dependabot.yml` and the pins workflow create update PRs against main. The dependency checks detect major upgrades and validate non-major candidates before merging.
+- `.github/workflows/trivy.yml` scans PR, manual, and exact-SHA pre-release snapshots without write credentials. The scheduled security workflow scans main and proposes verified fixes and waiver cleanup.
