@@ -23,6 +23,32 @@ dependencies = load("dependency-policy")
 
 
 class ReleasePolicy(unittest.TestCase):
+    def test_dev_draft_preserves_original_id_and_removes_empty_ci_duplicate(self):
+        source = "a" * 40
+        canonical = {"id": 42, "tag_name": "dev-draft", "draft": True, "prerelease": False, "assets": []}
+        duplicate = {
+            **canonical, "id": 43, "author": {"login": "github-actions[bot]"},
+            "body": f"Verified development build from {source}.",
+        }
+        with (
+            patch.object(release.subprocess, "run") as git,
+            patch.object(release, "rows", return_value=[duplicate, canonical]),
+            patch.object(release, "api", side_effect=[
+                {"object": {"sha": source}}, canonical, {**canonical, "target_commitish": source},
+            ]) as api,
+            patch.object(release, "asset_hashes"),
+            patch.object(release, "upload_assets") as upload,
+            patch.object(release, "verify_assets"),
+            patch.object(release, "command") as command,
+            patch.dict(release.os.environ, {"GITHUB_REPOSITORY": "example/tenka"}),
+        ):
+            git.return_value.returncode = 2
+            release.dev_draft(source, ".", "SHA256SUMS")
+
+            self.assertEqual(upload.call_args.args[0], canonical)
+            self.assertEqual(api.call_args.args[:3], ("releases/42", "--method", "PATCH"))
+            command.assert_called_once_with("gh", "api", "--method", "DELETE", "repos/example/tenka/releases/43")
+
     def test_publication_uses_draft_id_and_keeps_verified_assets_on_retry(self):
         names = ("Tenka-x86_64.AppImage", "Tenka-x86_64.AppImage.zsync", "io.github.yrmuq.tenka.flatpakref")
         with tempfile.TemporaryDirectory() as directory:

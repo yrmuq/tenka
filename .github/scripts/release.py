@@ -242,6 +242,71 @@ def retain_and_stamp_main(mode, source, tag, release_date):
     return target
 
 
+def asset_hashes(path, names):
+    return {name: f"sha256:{command('sha256sum', str(path / name)).split()[0]}" for name in names}
+
+
+def upload_assets(release, path, hashes):
+    existing = {asset["name"]: asset for asset in release["assets"]}
+    upload_url = release["upload_url"].split("{", 1)[0]
+    for name, digest in sorted(hashes.items()):
+        asset = existing.get(name)
+        if asset and asset["state"] == "uploaded" and asset["digest"] == digest:
+            continue
+        if asset:
+            command("gh", "api", "--method", "DELETE", endpoint(f"releases/assets/{asset['id']}"))
+        command("gh", "api", "--method", "POST", f"{upload_url}?{urlencode({'name': name})}",
+                "--header", "Content-Type: application/octet-stream", "--input", str(path / name))
+
+
+def verify_assets(release, hashes):
+    if {asset["name"]: (asset["state"], asset["digest"]) for asset in release["assets"]} != {
+        name: ("uploaded", digest) for name, digest in hashes.items()
+    }:
+        raise ValueError("Published asset names or digests do not match the verified build")
+
+
+def dev_draft(source, directory, *names):
+    tag = "dev-draft"
+    if api("git/ref/heads/dev")["object"]["sha"] != source:
+        print("A newer dev revision is available.")
+        return
+    tag_check = subprocess.run(["git", "ls-remote", "--exit-code", "origin", f"refs/tags/{tag}"])
+    if tag_check.returncode != 2:
+        raise ValueError("Could not verify that dev-draft has no Git tag")
+
+    path = Path(directory).resolve()
+    hashes = asset_hashes(path, names)
+    drafts = sorted(
+        (row for row in rows("releases?per_page=100") if row["tag_name"] == tag),
+        key=lambda row: row["id"],
+    )
+    if any(not row["draft"] or row["prerelease"] for row in drafts):
+        raise ValueError("The development release must be an unpublished draft")
+    for duplicate in drafts[1:]:
+        if (duplicate["assets"] or duplicate["author"]["login"] != "github-actions[bot]"
+                or not re.fullmatch(r"Verified development build from [a-f0-9]{40}\.", duplicate["body"] or "")):
+            raise ValueError("Unexpected duplicate development draft")
+
+    notes = f"Verified development build from {source}."
+    release = drafts[0] if drafts else api(
+        "releases", "--method", "POST", "-f", f"tag_name={tag}", "-f", f"target_commitish={source}",
+        "-f", "name=Tenka development build", "-f", f"body={notes}", "-F", "draft=true",
+    )
+    release_path = f"releases/{release['id']}"
+    upload_assets(release, path, hashes)
+    for asset in release["assets"]:
+        if asset["name"] not in hashes:
+            command("gh", "api", "--method", "DELETE", endpoint(f"releases/assets/{asset['id']}"))
+    verify_assets(api(release_path), hashes)
+    updated = api(release_path, "--method", "PATCH", "-f", f"target_commitish={source}", "-f", f"body={notes}")
+    if (updated["tag_name"] != tag or not updated["draft"] or updated["prerelease"]
+            or updated["target_commitish"] != source):
+        raise ValueError("Unexpected development draft source or channel")
+    for duplicate in drafts[1:]:
+        command("gh", "api", "--method", "DELETE", endpoint(f"releases/{duplicate['id']}"))
+
+
 def publish(mode, source, version, release_date, directory):
     refresh()
     tag = f"v{version}"
@@ -263,24 +328,10 @@ def publish(mode, source, version, release_date, directory):
     if release["tag_name"] != tag or release["prerelease"] or release["target_commitish"] != target:
         raise ValueError("Unexpected release source or channel")
 
-    hashes = {name: f"sha256:{command('sha256sum', str(path / name)).split()[0]}" for name in assets}
+    hashes = asset_hashes(path, assets)
     if release["draft"]:
-        existing = {asset["name"]: asset for asset in release["assets"]}
-        upload_url = release["upload_url"].split("{", 1)[0]
-        for name, digest in sorted(hashes.items()):
-            asset = existing.get(name)
-            if asset and asset["state"] == "uploaded" and asset["digest"] == digest:
-                continue
-            if asset:
-                command("gh", "api", "--method", "DELETE", endpoint(f"releases/assets/{asset['id']}"))
-            command("gh", "api", "--method", "POST", f"{upload_url}?{urlencode({'name': name})}",
-                    "--header", "Content-Type: application/octet-stream", "--input", str(path / name))
-
-    verified = api(release_path)
-    if {asset["name"]: (asset["state"], asset["digest"]) for asset in verified["assets"]} != {
-        name: ("uploaded", digest) for name, digest in hashes.items()
-    }:
-        raise ValueError("Published asset names or digests do not match the verified build")
+        upload_assets(release, path, hashes)
+    verify_assets(api(release_path), hashes)
     if release["draft"]:
         api(release_path, "--method", "PATCH", "-F", "draft=false", "-f", "make_latest=true")
     finalize(mode, version, release_date)
@@ -323,6 +374,8 @@ if __name__ == "__main__":
         set_version(*args)
     elif operation == "publish":
         publish(*args)
+    elif operation == "dev-draft":
+        dev_draft(*args)
     elif operation == "finalize":
         finalize(*args)
     else:
