@@ -12,5 +12,8 @@
   <launchable type="desktop-id">io.github.yrmuq.tenka.desktop</launchable>
   <url type="homepage">https://github.com/yrmuq/tenka</url>
   <url type="bugtracker">https://github.com/yrmuq/tenka/issues</url>
+  <releases>
+    <release version="0.7.0" date="2026-12-11"/>
+  </releases>
   <content_rating type="oars-1.1"/>
 </component>
