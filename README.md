@@ -92,7 +92,9 @@ Download the x86_64 `.AppImage` from the [latest stable release](https://github.
 
 ### Flatpak
 
-For releases that include Flatpak, open the `.flatpakref` from [GitHub Releases](https://github.com/yrmuq/tenka/releases). It installs Tenka from its signed GitHub Pages repository and obtains the runtime from Flathub. Use `flatpak update` or a software manager such as [Warehouse](https://flathub.org/apps/io.github.flattool.Warehouse) to manage updates.
+Open `Tenka.flatpakref` from [GitHub Releases](https://github.com/yrmuq/tenka/releases/latest) to install from the signed Tenka repository on GitHub Pages. The runtime comes from Flathub. Use `flatpak update` or a software manager such as [Warehouse](https://flathub.org/apps/io.github.flattool.Warehouse) to manage updates.
+
+`Tenka-x86_64.flatpak` is a standalone bundle for local installation with `flatpak install --bundle Tenka-x86_64.flatpak`. Install the required runtime from Flathub first if it is missing. Use `Tenka.flatpakref` to subscribe to updates.
 
 ### Command-line conversion
 

@@ -109,22 +109,13 @@ jobs:
         with:
           name: appimage-${{ needs.plan.outputs.source }}-${{ needs.plan.outputs.version }}
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: flatpak-${{ needs.plan.outputs.source }}-${{ needs.plan.outputs.version }}
+          path: flatpak
       - name: Publish the verified stable release
         run: |
-          (
-            cd dist
-            sha256sum --check SHA256SUMS
-            id=io.github.yrmuq.tenka
-            curl --fail --silent --show-error --retry 5 --retry-all-errors \
-              "https://yrmuq.github.io/tenka/$id.flatpakref" --output "$id.flatpakref"
-            grep -Fx "Name=$id" "$id.flatpakref"
-            grep -Fx 'Branch=stable' "$id.flatpakref"
-            grep -Fx 'SuggestRemoteName=tenka' "$id.flatpakref"
-            grep -Fx 'RuntimeRepo=https://flathub.org/repo/flathub.flatpakrepo' "$id.flatpakref"
-            grep -Fx 'Url=https://yrmuq.github.io/tenka/flatpak' "$id.flatpakref"
-            grep -Fx "GPGKey=$(cat "../.github/flatpak/signing-key.base64")" "$id.flatpakref"
-            sha256sum Tenka-x86_64.AppImage Tenka-x86_64.AppImage.zsync "$id.flatpakref" > SHA256SUMS
-          )
+          bash .github/scripts/prepare-release-assets.sh dist flatpak
           python3 .github/scripts/release.py publish "$MODE" "$SOURCE_SHA" "$VERSION" "$RELEASE_DATE" dist
 
   resume:

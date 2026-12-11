@@ -14,6 +14,10 @@ SHA = re.compile(r"[a-f0-9]{40}")
 MAIN = "refs/heads/main"
 WEEKLY = "tenka-weekly"
 PUBLISHED = "tenka-weekly-published"
+APPIMAGE = "Tenka-x86_64.AppImage"
+FLATPAK_REF = "Tenka.flatpakref"
+FLATPAK_BUNDLE = "Tenka-x86_64.flatpak"
+STABLE_ASSETS = {APPIMAGE, f"{APPIMAGE}.zsync", FLATPAK_REF, FLATPAK_BUNDLE, "SHA256SUMS"}
 
 
 def command(*args):
@@ -266,6 +270,68 @@ def verify_assets(release, hashes):
         raise ValueError("Published asset names or digests do not match the verified build")
 
 
+def stable_asset_hashes(directory):
+    path = Path(directory).resolve()
+    if {entry.name for entry in path.iterdir()} != STABLE_ASSETS:
+        raise ValueError("Unexpected release asset set")
+    subprocess.run(["sha256sum", "--check", "SHA256SUMS"], cwd=path, check=True)
+    return asset_hashes(path, STABLE_ASSETS)
+
+
+def latest_for_backfill(tag):
+    if not tag.startswith("v") or not VERSION.fullmatch(tag):
+        raise ValueError("Expected a stable version tag")
+    release = api("releases/latest")
+    target = git("rev-parse", f"refs/tags/{tag}^{{commit}}")
+    if (release["tag_name"] != tag or release["draft"] or release["prerelease"]
+            or release["target_commitish"] != target or release["immutable"]
+            or git("show", f"{target}:VERSION") != tag[1:]):
+        raise ValueError("The tag is not the expected editable stable release")
+    return release
+
+
+def backfill_source(tag, run_id):
+    if not run_id.isdecimal():
+        raise ValueError("Expected a numeric feature release run ID")
+    release = latest_for_backfill(tag)
+    source = git("rev-parse", f"{release['target_commitish']}^")
+    run = api(f"actions/runs/{run_id}")
+    if (run["path"] != ".github/workflows/release.yml" or run["head_branch"] != "main"
+            or run["event"] != "push" or run["head_sha"] != source or run["conclusion"] != "success"):
+        raise ValueError("The run did not publish this stable release")
+    manifest = git("show", f"{source}:.github/flatpak/io.github.yrmuq.tenka.yml")
+    runtime = re.search(r"^runtime-version: '(\d+\.\d+)'$", manifest, re.MULTILINE)
+    if not runtime:
+        raise ValueError("No Flatpak runtime version in the release source")
+    emit(source=source, version=tag[1:], runtime=runtime[1])
+
+
+def backfill_flatpak(tag, source, directory):
+    path = Path(directory).resolve()
+    hashes = stable_asset_hashes(path)
+    release = latest_for_backfill(tag)
+    if git("rev-parse", f"{release['target_commitish']}^") != source:
+        raise ValueError("The release source changed after selecting the artifacts")
+
+    legacy_ref = "io.github.yrmuq.tenka.flatpakref"
+    assets = {asset["name"]: asset for asset in release["assets"]}
+    if assets.keys() - STABLE_ASSETS - {legacy_ref}:
+        raise ValueError("The release has unexpected assets")
+    for name in (APPIMAGE, f"{APPIMAGE}.zsync"):
+        if assets.get(name, {}).get("digest") != hashes[name]:
+            raise ValueError(f"{name} differs from the original build")
+    old_ref = assets.get(legacy_ref, assets.get(FLATPAK_REF, {}))
+    if old_ref.get("digest") != hashes[FLATPAK_REF]:
+        raise ValueError("The Flatpak reference differs from the published release")
+
+    upload_assets(release, path, {name: hashes[name] for name in (FLATPAK_REF, FLATPAK_BUNDLE, "SHA256SUMS")})
+    release_path = f"releases/{release['id']}"
+    if legacy_ref in assets:
+        verify_assets(api(release_path), {**hashes, legacy_ref: hashes[FLATPAK_REF]})
+        command("gh", "api", "--method", "DELETE", endpoint(f"releases/assets/{assets[legacy_ref]['id']}"))
+    verify_assets(latest_for_backfill(tag), hashes)
+
+
 def is_ci_dev_draft(release):
     source = release["target_commitish"]
     return (
@@ -321,13 +387,7 @@ def publish(mode, source, version, release_date, directory):
     refresh()
     tag = f"v{version}"
     path = Path(directory).resolve()
-    appimage = "Tenka-x86_64.AppImage"
-    ref = "io.github.yrmuq.tenka.flatpakref"
-    assets = {appimage, f"{appimage}.zsync", ref, "SHA256SUMS"}
-    if {entry.name for entry in path.iterdir()} != assets:
-        raise ValueError("Unexpected release asset set")
-    subprocess.run(["sha256sum", "--check", "SHA256SUMS"], cwd=path, check=True)
-
+    hashes = stable_asset_hashes(path)
     target = retain_and_stamp_main(mode, source, tag, release_date)
     release = next((row for row in rows("releases?per_page=100") if row["tag_name"] == tag), None)
     if release is None:
@@ -338,7 +398,6 @@ def publish(mode, source, version, release_date, directory):
     if release["tag_name"] != tag or release["prerelease"] or release["target_commitish"] != target:
         raise ValueError("Unexpected release source or channel")
 
-    hashes = asset_hashes(path, assets)
     if release["draft"]:
         upload_assets(release, path, hashes)
     verify_assets(api(release_path), hashes)
@@ -384,6 +443,10 @@ if __name__ == "__main__":
         set_version(*args)
     elif operation == "publish":
         publish(*args)
+    elif operation == "backfill-source":
+        backfill_source(*args)
+    elif operation == "backfill-flatpak":
+        backfill_flatpak(*args)
     elif operation == "dev-draft":
         dev_draft(*args)
     elif operation == "finalize":

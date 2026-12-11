@@ -2,6 +2,16 @@ name: Stable feature release
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Latest stable release to backfill with both Flatpak assets
+        type: string
+        required: true
+      release_run:
+        description: Successful feature release run that built the original packages
+        type: string
+        required: true
 
 permissions: {}
 
@@ -11,6 +21,7 @@ concurrency:
 
 jobs:
   release:
+    if: github.event_name == 'push'
     uses: ./.github/workflows/stable.yml
     with:
       mode: feature
@@ -21,3 +32,53 @@ jobs:
       contents: write
       id-token: write
       pages: write
+
+  backfill-flatpak:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      RELEASE_RUN: ${{ inputs.release_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Identify the original release artifacts
+        id: source
+        run: python3 .github/scripts/release.py backfill-source "$TAG" "$RELEASE_RUN"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: appimage-${{ steps.source.outputs.source }}-${{ steps.source.outputs.version }}
+          path: dist
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release_run }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: flatpak-${{ steps.source.outputs.source }}-${{ steps.source.outputs.version }}
+          path: flatpak
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release_run }}
+      - name: Verify the original bundle in native Wayland and X11
+        env:
+          RUNTIME: ${{ steps.source.outputs.runtime }}
+        run: |
+          bash .github/scripts/prepare-release-assets.sh dist flatpak
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dbus-x11 flatpak weston xauth xdotool xvfb
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive -y flathub "org.freedesktop.Platform//$RUNTIME"
+          flatpak install --user --noninteractive --bundle dist/Tenka-x86_64.flatpak
+          for session in x11 wayland; do
+            dbus-run-session -- xvfb-run -a bash .github/scripts/smoke-desktop.sh \
+              flatpak io.github.yrmuq.tenka//stable "$session"
+          done
+      - name: Publish both Flatpak assets on the existing stable release
+        env:
+          SOURCE: ${{ steps.source.outputs.source }}
+        run: python3 .github/scripts/release.py backfill-flatpak "$TAG" "$SOURCE" dist

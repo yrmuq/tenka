@@ -23,14 +23,8 @@ cargo vendor --locked --versioned-dirs vendor > .cargo/config.toml
 state="$RUNNER_TEMP/tenka-flatpak"
 flatpak-builder --user --disable-rofiles-fuse --force-clean --state-dir="$state/builder" \
     --repo="$state/repo" --default-branch="$branch" "$state/build" "$manifest"
-if [[ "$branch" == test ]]; then
-    flatpak build-bundle "$state/repo" dist/Tenka-x86_64.flatpak "$id" test
-    flatpak install --user --noninteractive --bundle dist/Tenka-x86_64.flatpak
-else
-    flatpak build-bundle "$state/repo" dist/Tenka-x86_64.flatpak "$id" stable
-    flatpak remote-add --user --no-gpg-verify tenka-ci "$state/repo"
-    flatpak install --user --noninteractive -y tenka-ci "$id//stable"
-fi
+flatpak build-bundle "$state/repo" dist/Tenka-x86_64.flatpak "$id" "$branch"
+flatpak install --user --noninteractive --bundle dist/Tenka-x86_64.flatpak
 
 for session in x11 wayland; do
     dbus-run-session -- xvfb-run -a bash .github/scripts/smoke-desktop.sh flatpak "$id//$branch" "$session"

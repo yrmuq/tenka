@@ -51,7 +51,7 @@ class ReleasePolicy(unittest.TestCase):
             command.assert_called_once_with("gh", "api", "--method", "DELETE", "repos/example/tenka/releases/43")
 
     def test_publication_uses_draft_id_and_keeps_verified_assets_on_retry(self):
-        names = ("Tenka-x86_64.AppImage", "Tenka-x86_64.AppImage.zsync", "io.github.yrmuq.tenka.flatpakref")
+        names = ("Tenka-x86_64.AppImage", "Tenka-x86_64.AppImage.zsync", "Tenka.flatpakref", "Tenka-x86_64.flatpak")
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             for name in names:
@@ -111,6 +111,31 @@ class ReleasePolicy(unittest.TestCase):
         allocated = "tenka-weekly/2026-12-04/v0.4.6"
         self.assertEqual(release.allocate({previous}, "0.4", cutoff), ("v0.4.6", allocated))
         self.assertEqual(release.allocate({previous, allocated, "v0.4.7"}, "0.4", cutoff), ("v0.4.6", allocated))
+
+    def test_flatpak_backfill_preserves_appimage_and_retires_legacy_reference(self):
+        source = "a" * 40
+        hashes = {name: f"sha256:{name}" for name in release.STABLE_ASSETS}
+        legacy = "io.github.yrmuq.tenka.flatpakref"
+        image_assets = (release.APPIMAGE, f"{release.APPIMAGE}.zsync")
+        previous = [
+            {"name": name, "digest": hashes[name]} for name in image_assets
+        ] + [{"id": 43, "name": legacy, "digest": hashes[release.FLATPAK_REF]}]
+        old = {"id": 42, "target_commitish": "target", "assets": previous}
+        with (
+            patch.object(release, "git", return_value=source),
+            patch.object(release, "latest_for_backfill", side_effect=[old, old]),
+            patch.object(release, "api", return_value=old),
+            patch.object(release, "stable_asset_hashes", return_value=hashes),
+            patch.object(release, "verify_assets") as verify,
+            patch.object(release, "upload_assets") as upload,
+            patch.object(release, "command") as command,
+            patch.dict(release.os.environ, {"GITHUB_REPOSITORY": "example/tenka"}),
+        ):
+            release.backfill_flatpak("v0.7.0", source, ".")
+            self.assertEqual(set(upload.call_args.args[2]), release.STABLE_ASSETS - set(image_assets))
+            verify.assert_any_call(old, {**hashes, legacy: hashes[release.FLATPAK_REF]})
+            verify.assert_called_with(old, hashes)
+            command.assert_called_once_with("gh", "api", "--method", "DELETE", "repos/example/tenka/releases/assets/43")
 
     def test_major_dependency_changes_require_review(self):
         installed = {("demo", "registry", "1.2.3")}

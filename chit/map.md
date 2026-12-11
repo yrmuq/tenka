@@ -24,7 +24,7 @@
 - `.github/actions/build/action.yml` verifies the workspace, builds the AppImage, and runs its native Linux startup checks.
 - `.github/flatpak/` defines Flatpak metadata, the Flathub runtime, and the public signing key for Tenka's GitHub Pages repository.
 - `.github/workflows/dev.yml` updates the development draft, with Flatpak available for manual test builds.
-- `.github/workflows/release.yml` and `.github/workflows/weekly.yml` select feature and weekly patch releases. The shared stable workflow builds both packages, deploys the signed Flatpak repository, and publishes GitHub Latest.
+- `.github/workflows/release.yml` and `.github/workflows/weekly.yml` select feature and weekly patch releases. The shared stable workflow deploys the signed Flatpak repository and publishes the verified AppImage, Flatpak reference, and standalone bundle. The feature workflow can also add Flatpak assets to the latest feature release from its original build artifacts.
 - `.github/workflows/sync.yml` integrates main into dev and queues validation for the exact updated revision.
 - `.github/dependabot.yml` and the pins workflow create update PRs against main. The dependency checks detect major upgrades and validate non-major candidates before merging.
 - `.github/workflows/trivy.yml` scans PR, manual, and exact-SHA pre-release snapshots without write credentials. The scheduled security workflow scans main and proposes verified fixes and waiver cleanup.
