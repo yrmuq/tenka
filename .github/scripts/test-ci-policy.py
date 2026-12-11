@@ -25,16 +25,17 @@ dependencies = load("dependency-policy")
 class ReleasePolicy(unittest.TestCase):
     def test_dev_draft_preserves_original_id_and_removes_empty_ci_duplicate(self):
         source = "a" * 40
-        canonical = {"id": 42, "tag_name": "dev-draft", "draft": True, "prerelease": False, "assets": []}
-        duplicate = {
-            **canonical, "id": 43, "author": {"login": "github-actions[bot]"},
-            "body": f"Verified development build from {source}.",
+        canonical = {
+            "id": 42, "tag_name": "untagged-test", "draft": True, "prerelease": False, "assets": [],
+            "name": "Tenka development build", "author": {"login": "github-actions[bot]"},
+            "target_commitish": source, "body": f"Verified development build from {source}.",
         }
+        duplicate = {**canonical, "id": 43, "tag_name": "dev-draft"}
         with (
             patch.object(release.subprocess, "run") as git,
             patch.object(release, "rows", return_value=[duplicate, canonical]),
             patch.object(release, "api", side_effect=[
-                {"object": {"sha": source}}, canonical, {**canonical, "target_commitish": source},
+                {"object": {"sha": source}}, canonical, {**canonical, "tag_name": "dev-draft"},
             ]) as api,
             patch.object(release, "asset_hashes"),
             patch.object(release, "upload_assets") as upload,
@@ -46,7 +47,7 @@ class ReleasePolicy(unittest.TestCase):
             release.dev_draft(source, ".", "SHA256SUMS")
 
             self.assertEqual(upload.call_args.args[0], canonical)
-            self.assertEqual(api.call_args.args[:3], ("releases/42", "--method", "PATCH"))
+            self.assertEqual(api.call_args.args[:5], ("releases/42", "--method", "PATCH", "-f", "tag_name=dev-draft"))
             command.assert_called_once_with("gh", "api", "--method", "DELETE", "repos/example/tenka/releases/43")
 
     def test_publication_uses_draft_id_and_keeps_verified_assets_on_retry(self):

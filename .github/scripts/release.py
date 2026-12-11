@@ -266,6 +266,15 @@ def verify_assets(release, hashes):
         raise ValueError("Published asset names or digests do not match the verified build")
 
 
+def is_ci_dev_draft(release):
+    source = release["target_commitish"]
+    return (
+        release["draft"] and release["name"] == "Tenka development build"
+        and release["author"]["login"] == "github-actions[bot]" and SHA.fullmatch(source)
+        and release["body"] == f"Verified development build from {source}."
+    )
+
+
 def dev_draft(source, directory, *names):
     tag = "dev-draft"
     if api("git/ref/heads/dev")["object"]["sha"] != source:
@@ -278,14 +287,14 @@ def dev_draft(source, directory, *names):
     path = Path(directory).resolve()
     hashes = asset_hashes(path, names)
     drafts = sorted(
-        (row for row in rows("releases?per_page=100") if row["tag_name"] == tag),
+        (row for row in rows("releases?per_page=100") if row["tag_name"] == tag
+         or (row["tag_name"].startswith("untagged-") and is_ci_dev_draft(row))),
         key=lambda row: row["id"],
     )
     if any(not row["draft"] or row["prerelease"] for row in drafts):
         raise ValueError("The development release must be an unpublished draft")
     for duplicate in drafts[1:]:
-        if (duplicate["assets"] or duplicate["author"]["login"] != "github-actions[bot]"
-                or not re.fullmatch(r"Verified development build from [a-f0-9]{40}\.", duplicate["body"] or "")):
+        if duplicate["assets"] or not is_ci_dev_draft(duplicate):
             raise ValueError("Unexpected duplicate development draft")
 
     notes = f"Verified development build from {source}."
@@ -299,12 +308,13 @@ def dev_draft(source, directory, *names):
         if asset["name"] not in hashes:
             command("gh", "api", "--method", "DELETE", endpoint(f"releases/assets/{asset['id']}"))
     verify_assets(api(release_path), hashes)
-    updated = api(release_path, "--method", "PATCH", "-f", f"target_commitish={source}", "-f", f"body={notes}")
+    for duplicate in drafts[1:]:
+        command("gh", "api", "--method", "DELETE", endpoint(f"releases/{duplicate['id']}"))
+    updated = api(release_path, "--method", "PATCH", "-f", f"tag_name={tag}",
+                  "-f", f"target_commitish={source}", "-f", f"body={notes}")
     if (updated["tag_name"] != tag or not updated["draft"] or updated["prerelease"]
             or updated["target_commitish"] != source):
         raise ValueError("Unexpected development draft source or channel")
-    for duplicate in drafts[1:]:
-        command("gh", "api", "--method", "DELETE", endpoint(f"releases/{duplicate['id']}"))
 
 
 def publish(mode, source, version, release_date, directory):
