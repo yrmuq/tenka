@@ -34,5 +34,5 @@ desktop:
   remote: tenka
   key: tenka.gpg
   key_sha256: f2b8167e261d03f911a57fb1bcef148248fbe2a651e3b3664c32cca100b3b53c
-  url: https://yrmuq.github.io/tenka/flatpak/
+  url: https://yrmuq.github.io/tenka/
   config: io.github.yrmuq.tenka/app.ron
