@@ -16,13 +16,13 @@ fi
 
 cargo build --release --locked -p tenka
 
+mkdir -p "$root/dist"
 appdir=$(mktemp -d "$root/dist/.appimage.XXXXXX")
 trap 'rm -rf "$appdir"' EXIT
 app_root="$appdir/Tenka.AppDir"
 binary="$app_root/usr/bin/tenka"
 notices="$app_root/usr/share/doc/tenka"
 
-mkdir -p "$root/dist"
 install -D target/release/tenka "$binary"
 for catalog in English Russian; do
     install -D -m 644 "languages/$catalog.ini" "$app_root/usr/share/tenka/languages/$catalog.ini"
