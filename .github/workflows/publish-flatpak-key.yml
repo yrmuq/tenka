@@ -1,0 +1,83 @@
+name: Publish Flatpak GPG key
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: tenka-pages
+  queue: max
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.build.outputs.artifact }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare Flatpak repository with public GPG key
+        id: build
+        env:
+          FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak ostree curl gnupg
+          mkdir -p site/flatpak
+          base64 --decode .github/flatpak/signing-key.base64 > site/flatpak/tenka.gpg
+          echo "f2b8167e261d03f911a57fb1bcef148248fbe2a651e3b3664c32cca100b3b53c  site/flatpak/tenka.gpg" | sha256sum -c -
+          export GNUPGHOME
+          GNUPGHOME=$(mktemp -d)
+          trap 'gpgconf --kill all || true; rm -rf -- "$GNUPGHOME"' EXIT
+          gpg --batch --import site/flatpak/tenka.gpg
+          fpr=$(gpg --batch --with-colons --list-keys | awk -F: '$1=="fpr" && !found {print $10; found=1}')
+          printf '%s' "${FLATPAK_GPG_PRIVATE_KEY:?}" | gpg --batch --import
+          unset FLATPAK_GPG_PRIVATE_KEY
+          test "$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1=="fpr" && !found {print $10; found=1}')" = "$fpr"
+          ostree --repo=site/flatpak init --mode=archive
+          ostree --repo=site/flatpak remote add --gpg-import=site/flatpak/tenka.gpg --set=gpg-verify-summary=true previous https://yrmuq.github.io/tenka/flatpak
+          ostree --repo=site/flatpak pull --mirror --max-outstanding-fetcher-requests=2 --network-retries=10 previous
+          ostree --repo=site/flatpak remote delete previous
+          ostree --repo=site/flatpak rev-parse app/io.github.yrmuq.tenka/x86_64/stable
+          flatpak build-update-repo --generate-static-deltas --static-delta-jobs=2 --gpg-sign="$fpr" --gpg-homedir="$GNUPGHOME" site/flatpak
+          curl -fsSL https://yrmuq.github.io/tenka/io.github.yrmuq.tenka.flatpakref -o site/io.github.yrmuq.tenka.flatpakref
+          echo "artifact=tenka-flatpak-key-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          name: ${{ steps.build.outputs.artifact }}
+          path: site
+
+  deploy:
+    needs: prepare
+    runs-on: ubuntu-26.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        id: deploy
+        with:
+          artifact_name: ${{ needs.prepare.outputs.artifact }}
+      - name: Verify live Pages files
+        run: |
+          set -euo pipefail
+          for _ in {1..12}; do
+            if curl -fsSL https://yrmuq.github.io/tenka/flatpak/tenka.gpg -o tenka.gpg &&
+               echo "f2b8167e261d03f911a57fb1bcef148248fbe2a651e3b3664c32cca100b3b53c  tenka.gpg" | sha256sum -c - &&
+               curl -fsSI https://yrmuq.github.io/tenka/flatpak/summary >/dev/null &&
+               curl -fsSI https://yrmuq.github.io/tenka/io.github.yrmuq.tenka.flatpakref >/dev/null; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
