@@ -28,4 +28,4 @@
 
 ## External Compatibility Constraints
 
-- Keep the existing Flatpak signing key, application ID, and GitHub Pages remote URL (`https://yrmuq.github.io/tenka/flatpak/`) so installed Flatpaks can update in place.
+- Keep the existing Flatpak signing key and application ID with the Pages root remote URL (`https://yrmuq.github.io/tenka/` matching shared `release / pages`).
