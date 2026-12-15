@@ -80,6 +80,7 @@ fn run() -> eframe::Result {
             let theme = parse_theme(theme.as_deref().and_then(OsStr::to_str));
             return comparison::run(icon, &language, theme, args.map(PathBuf::from).collect());
         }
+        Some("--window") => {}
         Some(_) => {
             let arg = command.unwrap_or_default();
             eprintln!(

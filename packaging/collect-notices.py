@@ -1,4 +1,4 @@
-"""Collect upstream notices for dependencies distributed in the AppImage."""
+"""Collect upstream notices for dependencies distributed in the package."""
 
 import json
 import sys
@@ -42,6 +42,7 @@ for package in sorted((packages[id_] for id_ in visited), key=lambda p: (p["name
     paths = (
         path
         for location in ["", *vendored.get(package["name"], [])]
+        if (root / location).is_dir()
         for path in (root / location).iterdir()
         if path.is_file() and path.name.upper().startswith(
             ("LICENSE", "LICENCE", "COPYING", "NOTICE", "PATENTS", "OFL", "UFL")

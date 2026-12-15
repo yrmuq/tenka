@@ -1,0 +1,21 @@
+name: Verify published desktop packages
+run-name: ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable release tag to verify
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    uses: yrmuq/.github/.github/workflows/verify-packages.yml@main
+    with:
+      tag: ${{ inputs.tag }}
+      app: Tenka
+      app_id: io.github.yrmuq.tenka
