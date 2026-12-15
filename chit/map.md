@@ -8,7 +8,7 @@
 - `crates/tenka-gui/src/main.rs` implements the conversion window and routes batch work through a background worker.
 - `crates/tenka-gui/src/cli.rs` runs headless file and folder conversions and writes JSON progress and reports.
 - `crates/tenka-gui/src/about.rs` renders About, reads attribution rows from the README, and opens the hidden window settings from the logo.
-- `crates/tenka-gui/src/window_size.rs` renders the Secret menu and manages its window size, title, and toolbar layout settings.
+- `crates/tenka-gui/src/window_size.rs` renders the Secret menu and manages and persists its window size, title, and toolbar layout settings.
 - `crates/tenka-gui/src/image_info.rs` loads image and filesystem metadata, shows the details dialog, and opens the previewed file in its default viewer.
 - `crates/tenka-gui/src/updates.rs` checks GitHub for a newer stable release when requested from About.
 - `crates/tenka-gui/src/jobs.rs` bridges the desktop interface to the library, scans imported folders, probes queued file sizes and dimensions, and handles file saving and desktop opening requests.
@@ -17,7 +17,7 @@
 - `crates/tenka-gui/src/comparison.rs` runs the comparison window and synchronizes zoom and pan between full-resolution images.
 - `crates/tenka-gui/src/language.rs` loads the English and Russian catalogs from `languages/`.
 - `crates/tenka-gui/src/theme.rs` applies app colors and follows system appearance through the Linux settings portal for both windows.
-- `crates/tenka-gui/src/window_icon.rs` provides desktop icon metadata for standalone AppImages on Wayland.
+- `crates/tenka-gui/src/window_icon.rs` provides desktop icon metadata for standalone AppImages on Wayland and cleans up stale shadow launchers when an installed launcher exists.
 - `crates/tenka-gui/src/icons.rs` draws the language, appearance, and comparison buttons.
 - `crates/tenka-gui/src/file_drop.rs` reads dropped file paths from egui for both windows.
 - `packaging/` contains the Linux desktop entry used by both package formats.

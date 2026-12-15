@@ -58,7 +58,7 @@ impl Catalog {
         }
         let kib = bytes as f64 / 1024.0;
         // Display thousands of the previous KiB counter in the compact table.
-        let (value, unit) = if kib >= 1000.0 {
+        let (value, unit) = if (kib * 10.0).round() >= 10_000.0 {
             (kib / 1000.0, 119)
         } else {
             (kib, 118)
@@ -102,7 +102,9 @@ fn entries(catalog: &'static str) -> impl Iterator<Item = (u16, &'static str, &'
         .lines()
         .filter_map(|line| {
             let (id, body) = line.split_once('=')?;
-            let (original, translation) = body.split_once('=')?;
+            let (original, translation) = body
+                .split_once(" = ")
+                .or_else(|| body.split_once('='))?;
             Some((id.trim().parse().ok()?, original.trim(), translation.trim()))
         })
 }
@@ -141,15 +143,34 @@ fn matching_placeholders(original: &str, translation: &str) -> bool {
 }
 
 fn system_language() -> &'static str {
-    for key in ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(value) = env::var(key) {
-            for locale in value.split(':') {
-                match locale.split(['_', '-', '.', '@']).next() {
-                    Some("ru") => return "ru",
-                    Some("en" | "C" | "POSIX") => return "en",
-                    _ => {}
-                }
+    language_from_vars(|key| env::var(key).ok())
+}
+
+fn language_from_vars(get: impl Fn(&str) -> Option<String>) -> &'static str {
+    let parse = |value: &str| {
+        for locale in value.split(':') {
+            match locale.split(['_', '-', '.', '@']).next() {
+                Some("ru") => return Some("ru"),
+                Some("en" | "C" | "POSIX") => return Some("en"),
+                _ => {}
             }
+        }
+        None
+    };
+    if let Some(lc_all) = get("LC_ALL").filter(|value| !value.is_empty()) {
+        return parse(&lc_all).unwrap_or("en");
+    }
+    let active_locale = get("LC_MESSAGES")
+        .filter(|value| !value.is_empty())
+        .or_else(|| get("LANG").filter(|value| !value.is_empty()));
+    if let Some(locale) = active_locale.as_deref()
+        && matches!(locale.split(['.', '@']).next(), Some("C" | "POSIX"))
+    {
+        return "en";
+    }
+    for value in [get("LANGUAGE"), active_locale] {
+        if let Some(lang) = value.as_deref().and_then(parse) {
+            return lang;
         }
     }
     "en"
@@ -191,7 +212,36 @@ mod tests {
         assert_eq!(ru.file_size(18_907_265), "18,5 МБ");
         assert_eq!(ru.file_size(1_462_628), "1,4 МБ");
         assert_eq!(en.file_size(1_462_628), "1.4 MB");
+        assert_eq!(en.file_size(1_023_950), "1.0 MB");
         assert_eq!(en.file_size(1_536), "1.5 KB");
         assert_eq!(en.file_size(512), "512 B");
+    }
+
+    #[test]
+    fn posix_c_locale_ignores_language_fallback_list() {
+        assert_eq!(
+            language_from_vars(|key| match key {
+                "LC_ALL" => Some("C.UTF-8".into()),
+                "LANGUAGE" => Some("ru".into()),
+                _ => None,
+            }),
+            "en"
+        );
+        assert_eq!(
+            language_from_vars(|key| match key {
+                "LANG" => Some("POSIX".into()),
+                "LANGUAGE" => Some("ru".into()),
+                _ => None,
+            }),
+            "en"
+        );
+        assert_eq!(
+            language_from_vars(|key| match key {
+                "LANG" => Some("en_US.UTF-8".into()),
+                "LANGUAGE" => Some("ru:en".into()),
+                _ => None,
+            }),
+            "ru"
+        );
     }
 }

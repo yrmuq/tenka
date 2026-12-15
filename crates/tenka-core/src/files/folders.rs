@@ -122,6 +122,24 @@ pub fn create_output_subfolder(root: &Path, relative: &Path) -> Result<PathBuf, 
     Ok(folder)
 }
 
+#[cfg(unix)]
+fn sync_directory_chain(root: &Path, relative: &Path) -> io::Result<()> {
+    let mut folder = root.to_owned();
+    fs::File::open(&folder)?.sync_all()?;
+    for component in relative.components() {
+        if let Component::Normal(name) = component {
+            folder.push(name);
+            fs::File::open(&folder)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_directory_chain(_: &Path, _: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 #[derive(Debug, Error)]
 pub enum FolderError {
     #[error("Could not open source folder")]
@@ -224,8 +242,13 @@ pub fn convert_folder(
                 FileError::Destination(io::Error::new(io::ErrorKind::InvalidInput, error))
             })?;
             fs::create_dir_all(destination).map_err(FileError::Destination)?;
-            create_output_subfolder(destination, relative)
-                .map_err(|error| FileError::Destination(io::Error::other(error)))
+            let subfolder = create_output_subfolder(destination, relative)
+                .map_err(|error| FileError::Destination(io::Error::other(error)))?;
+            if source_policy == SourcePolicy::DeleteAfterSave {
+                sync_directory_chain(destination, relative)
+                    .map_err(FileError::Destination)?;
+            }
+            Ok(subfolder)
         });
         if matches!(result, Err(FileError::Conversion(CodecError::Cancelled))) {
             interrupted = true;

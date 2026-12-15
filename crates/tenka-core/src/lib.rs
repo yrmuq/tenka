@@ -210,7 +210,7 @@ impl Setting {
 
     fn decode(self, bytes: &[u8], runner: &Option<ThreadsRunner<'_>>) -> Result<RgbaImage> {
         if self == Self::JxlReversible {
-            let normalize = jxl_header::needs_color_conversion(bytes)?;
+            let normalize = jxl_header::needs_color_conversion(bytes, MAX_JPEG_XL_PIXELS)?;
             return decode_jxl(bytes, runner, normalize);
         }
         match self.format() {
@@ -250,7 +250,7 @@ pub fn decode_for_comparison(bytes: &[u8]) -> Result<RgbaImage> {
         return Err(Error::Limits);
     }
     if jpegxl_rs::utils::check_valid_signature(bytes) == Some(true) {
-        let needs_color_conversion = jxl_header::needs_color_conversion(bytes)?;
+        let needs_color_conversion = jxl_header::needs_color_conversion(bytes, MAX_PIXELS)?;
         decode_jxl(bytes, &parallel_runner(), needs_color_conversion)
     } else {
         raster::decode(bytes)
@@ -492,31 +492,55 @@ impl Source {
         search.check_cancelled()?;
         search.max_bytes = output_budget(source_bytes, baseline.bytes.len());
         let fits = baseline.bytes.len() <= search.max_bytes;
-        let smaller = if detailed {
+        let mut baseline = Some(baseline);
+        let smaller = if mode == OptimizationMode::Cheap {
+            let mut smallest: Option<Output> = fits.then(|| baseline.take().unwrap());
+            self.visit_candidates(options, search, &runner, |candidate| {
+                if smallest.as_ref().is_none_or(|current| {
+                    candidate.bytes.len() < current.bytes.len()
+                        || candidate.bytes.len() == current.bytes.len()
+                            && candidate.quality > current.quality
+                }) {
+                    smallest = Some(candidate);
+                }
+            })?;
+            smallest
+        } else if detailed {
+            const CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+            let mut cached_bytes = 0usize;
             let mut candidates = Vec::new();
             if fits {
-                candidates.push(Candidate::from(&baseline));
+                let base = baseline.take().unwrap();
+                cached_bytes += base.bytes.len();
+                candidates.push(Candidate::from_output(base, true));
             }
             self.visit_candidates(options, search, &runner, |output| {
-                candidates.push(Candidate::from(&output));
-            })?;
-            if let Some(candidate) = economical_candidate(&candidates, mode) {
-                if candidate.setting == baseline.setting
-                    && candidate.dimensions == self.dimensions()
-                {
-                    return Ok(Some(baseline));
+                let keep_bytes =
+                    cached_bytes.saturating_add(output.bytes.len()) <= CACHE_BUDGET_BYTES;
+                if keep_bytes {
+                    cached_bytes += output.bytes.len();
                 }
-                search.check_cancelled()?;
+                candidates.push(Candidate::from_output(output, keep_bytes));
+            })?;
+            if let Some(index) = economical_candidate(&candidates, mode) {
+                let candidate = candidates.swap_remove(index);
                 let (width, height) = candidate.dimensions;
-                let image = raster::limit_size(&self.0, width.max(height));
-                let output = encode_output(&image, candidate.quality, candidate.setting, &runner)?;
-                (output.bytes.len() <= search.max_bytes).then_some(output)
+                let quality = candidate.quality;
+                let setting = candidate.setting;
+                if let Some(output) = candidate.into_output() {
+                    Some(output)
+                } else {
+                    search.check_cancelled()?;
+                    let image = raster::limit_size(&self.0, width.max(height));
+                    let output = encode_output(&image, quality, setting, &runner)?;
+                    (output.bytes.len() <= search.max_bytes).then_some(output)
+                }
             } else {
                 None
             }
         } else {
             if fits {
-                return Ok(Some(baseline));
+                return Ok(baseline);
             }
             let mut best: Option<Output> = None;
             self.visit_candidates(options, search, &runner, |candidate| {
@@ -536,7 +560,8 @@ impl Source {
             return Ok(smaller);
         }
 
-        let mut smallest = baseline;
+        let mut smallest = baseline
+            .expect("baseline is still available when no smaller candidate fit");
         search.max_bytes = smallest.bytes.len();
         search.detailed = true;
         search.exhaustive = true;
@@ -644,33 +669,43 @@ impl Source {
     }
 }
 
-#[derive(Clone, Copy)]
 struct Candidate {
     setting: Setting,
     dimensions: (u32, u32),
     quality: f64,
     bytes: usize,
+    encoded: Option<Vec<u8>>,
 }
 
-impl From<&Output> for Candidate {
-    fn from(output: &Output) -> Self {
+impl Candidate {
+    fn from_output(output: Output, keep_bytes: bool) -> Self {
         Self {
             setting: output.setting,
             dimensions: output.dimensions,
             quality: output.quality,
             bytes: output.bytes.len(),
+            encoded: keep_bytes.then_some(output.bytes),
         }
+    }
+
+    fn into_output(self) -> Option<Output> {
+        Some(Output {
+            bytes: self.encoded?,
+            dimensions: self.dimensions,
+            quality: self.quality,
+            setting: self.setting,
+        })
     }
 }
 
-fn economical_candidate(candidates: &[Candidate], mode: OptimizationMode) -> Option<Candidate> {
-    let cheap = candidates.iter().min_by(|a, b| {
+fn economical_candidate(candidates: &[Candidate], mode: OptimizationMode) -> Option<usize> {
+    let (cheap_index, cheap) = candidates.iter().enumerate().min_by(|(_, a), (_, b)| {
         a.bytes
             .cmp(&b.bytes)
             .then_with(|| b.quality.total_cmp(&a.quality))
     })?;
     if mode == OptimizationMode::Cheap {
-        return Some(*cheap);
+        return Some(cheap_index);
     }
     let highest = candidates.iter().max_by(|a, b| {
         a.quality
@@ -678,7 +713,7 @@ fn economical_candidate(candidates: &[Candidate], mode: OptimizationMode) -> Opt
             .then_with(|| b.bytes.cmp(&a.bytes))
     })?;
     if highest.quality <= cheap.quality || highest.bytes <= cheap.bytes {
-        return Some(*cheap);
+        return Some(cheap_index);
     }
 
     // Normalize the available trade-off per image, with equal weight on quality
@@ -692,14 +727,17 @@ fn economical_candidate(candidates: &[Candidate], mode: OptimizationMode) -> Opt
     };
     candidates
         .iter()
-        .filter(|candidate| candidate.bytes <= highest.bytes && candidate.quality >= cheap.quality)
-        .min_by(|a, b| {
+        .enumerate()
+        .filter(|(_, candidate)| {
+            candidate.bytes <= highest.bytes && candidate.quality >= cheap.quality
+        })
+        .min_by(|(_, a), (_, b)| {
             distance(a)
                 .total_cmp(&distance(b))
                 .then_with(|| b.quality.total_cmp(&a.quality))
                 .then_with(|| a.bytes.cmp(&b.bytes))
         })
-        .copied()
+        .map(|(index, _)| index)
 }
 
 fn accepted_quality(similarity: Option<raster::Similarity>, min_quality: f64) -> Option<f64> {
@@ -967,10 +1005,13 @@ mod tests {
                     dimensions: (96, 64),
                     quality,
                     bytes,
+                    encoded: None,
                 }
             });
-        let balance = economical_candidate(&candidates, OptimizationMode::Balance).unwrap();
-        let cheap = economical_candidate(&candidates, OptimizationMode::Cheap).unwrap();
+        let balance_index = economical_candidate(&candidates, OptimizationMode::Balance).unwrap();
+        let cheap_index = economical_candidate(&candidates, OptimizationMode::Cheap).unwrap();
+        let balance = &candidates[balance_index];
+        let cheap = &candidates[cheap_index];
         assert_eq!((balance.quality, balance.bytes), (92.0, 512));
         assert_eq!((cheap.quality, cheap.bytes), (80.0, 256));
     }

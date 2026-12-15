@@ -146,11 +146,12 @@ fn convert_file_to(
 ) -> Result<FileConversion, FileError> {
     check_cancelled(Some(cancelled))?;
     let file = open_image(source).map_err(FileError::Read)?;
+    let metadata = file.metadata().map_err(FileError::Read)?;
+    if metadata.len() > MAX_INPUT_BYTES {
+        return Err(FileError::Conversion(crate::Error::Limits));
+    }
     let delete = source_policy == SourcePolicy::DeleteAfterSave;
-    let original = delete
-        .then(|| file.metadata())
-        .transpose()
-        .map_err(FileError::Read)?;
+    let original = delete.then_some(metadata);
     let input = read_bounded(&file).map_err(FileError::Read)?;
     let (source_dimensions, output) = optimize_for_conversion(&input, options, mode, cancelled)?;
     check_cancelled(Some(cancelled))?;

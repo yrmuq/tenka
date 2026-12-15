@@ -7,5 +7,6 @@ pub(crate) fn take_dropped_paths(context: &Context) -> Vec<PathBuf> {
     drops
         .into_iter()
         .map(|file| file.path().to_owned())
+        .filter(|path| !path.as_os_str().is_empty())
         .collect()
 }

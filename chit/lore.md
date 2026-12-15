@@ -16,8 +16,10 @@
 - Judge compression and resizing against the same original at a common scale so that the search accounts for detail lost during resizing.
 - Keep the comparison window's zoom and pan tied to the same relative image coordinates at every rendered resolution.
 - In Split mode, draw every image into one shared frame and clip each image to its assigned region.
+- Lock main window resizing by default so the Secret menu unlock toggle matches its label.
 
 ## Compatibility Workarounds
 
 - Apply the main window resize constraints after creation, since Winit 0.30's fallback Wayland decorations are created after the startup size hints.
 - Keep the packaged desktop ID and Wayland window IDs identical so the compositor can look up the icon while Winit lacks support for setting a native Wayland window icon.
+- Remove owned Wayland AppImage `.desktop` shadow entries when an installed launcher is present or when running outside AppImage.

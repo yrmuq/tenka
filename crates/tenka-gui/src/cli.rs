@@ -208,15 +208,15 @@ pub fn run(args: impl Iterator<Item = OsString>) -> i32 {
 }
 
 fn run_conversion(command: Command) -> (i32, Value) {
-    let mut stderr = io::stderr().lock();
     let mut progress_error = None;
     let report = command.convert(&CANCELLED, |event| {
         if progress_error.is_none() {
+            let mut stderr = io::stderr().lock();
             progress_error = write_json(&mut stderr, &progress_json(event)).err();
         }
     });
     if let Some(error) = progress_error {
-        let _ = writeln!(stderr, "[E237] Could not write JSON progress: {error}");
+        let _ = writeln!(io::stderr(), "[E237] Could not write JSON progress: {error}");
     }
     let report = match report {
         Ok(report) => report,

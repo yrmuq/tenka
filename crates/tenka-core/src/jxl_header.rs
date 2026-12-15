@@ -24,8 +24,8 @@ impl Drop for HeaderDecoder {
     }
 }
 
-pub fn needs_color_conversion(bytes: &[u8]) -> Result<bool> {
-    image_header(bytes, crate::MAX_PIXELS).map(|(_, normalize)| normalize)
+pub fn needs_color_conversion(bytes: &[u8], max_pixels: u64) -> Result<bool> {
+    image_header(bytes, max_pixels).map(|(_, normalize)| normalize)
 }
 
 pub fn image_header(bytes: &[u8], max_pixels: u64) -> Result<((u32, u32), bool)> {

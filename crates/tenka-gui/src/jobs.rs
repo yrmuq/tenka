@@ -173,7 +173,15 @@ fn scan_inputs(paths: Vec<PathBuf>) -> ScannedInputs {
             files.push(InputFile::from(path));
             continue;
         }
-        let root_name = path.file_name().map(Path::new).unwrap_or(Path::new(""));
+        let root_name = path
+            .file_name()
+            .map(PathBuf::from)
+            .or_else(|| {
+                fs::canonicalize(&path)
+                    .ok()
+                    .and_then(|resolved| resolved.file_name().map(PathBuf::from))
+            })
+            .unwrap_or_default();
         let scan = scan_folder(&path);
         errors.extend(scan.errors.into_iter().map(|error| error.to_string()));
         files.extend(scan.files.into_iter().map(|file| {
@@ -209,6 +217,49 @@ pub fn probe_inputs() -> Sender<Vec<InputProbe>> {
     send
 }
 
+pub fn pick_images(
+    context: &Context,
+    filter_name: String,
+    extensions: &'static [&'static str],
+) -> Receiver<Vec<PathBuf>> {
+    spawn_dialog(context, move || {
+        rfd::FileDialog::new()
+            .add_filter(&filter_name, extensions)
+            .pick_files()
+            .unwrap_or_default()
+    })
+}
+
+pub fn pick_folder(context: &Context, directory: Option<PathBuf>) -> Receiver<Option<PathBuf>> {
+    spawn_dialog(context, move || {
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(directory) = directory {
+            dialog = dialog.set_directory(directory);
+        }
+        dialog.pick_folder()
+    })
+}
+
+pub fn pick_folder_paths(context: &Context) -> Receiver<Vec<PathBuf>> {
+    spawn_dialog(context, || {
+        rfd::FileDialog::new().pick_folder().into_iter().collect()
+    })
+}
+
+fn spawn_dialog<T: Send + 'static>(
+    context: &Context,
+    run: impl FnOnce() -> T + Send + 'static,
+) -> Receiver<T> {
+    let context = context.clone();
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        if send.send(run()).is_ok() {
+            context.request_repaint();
+        }
+    });
+    receive
+}
+
 pub fn reveal_file(context: &Context, path: PathBuf) -> Receiver<Result<(), Failure>> {
     desktop_request(context, path, 133, |path| {
         show_in_file_manager(path, "ShowItems")
@@ -217,28 +268,30 @@ pub fn reveal_file(context: &Context, path: PathBuf) -> Receiver<Result<(), Fail
 
 pub fn open_folder(context: &Context, path: PathBuf) -> Receiver<Result<(), Failure>> {
     desktop_request(context, path, 71, |path| {
-        show_in_file_manager(path, "ShowFolders")
+        show_in_file_manager(path, "ShowFolders").or_else(|_| xdg_open(path))
     })
 }
 
 pub fn open_image(context: &Context, path: PathBuf) -> Receiver<Result<(), Failure>> {
-    desktop_request(context, path, 200, |path| {
-        use std::process::{Command, Stdio};
+    desktop_request(context, path, 200, xdg_open)
+}
 
-        let absolute = std::path::absolute(path).map_err(|error| error.to_string())?;
-        let status = Command::new("xdg-open")
-            .arg(absolute)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|error| error.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(status.to_string())
-        }
-    })
+fn xdg_open(path: &Path) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    let absolute = std::path::absolute(path).map_err(|error| error.to_string())?;
+    let status = Command::new("xdg-open")
+        .arg(absolute)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|error| error.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(status.to_string())
+    }
 }
 
 fn desktop_request(
@@ -315,7 +368,8 @@ pub fn load_comparison(
     let context = context.clone();
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {
-        let result = read_image(&file)
+        let result = check_input_size(&file)
+            .and_then(|()| read_image(&file))
             .and_then(|bytes| tenka_core::decode_for_comparison(&bytes).map_err(Failure::from))
             .map(|image| {
                 let width = image.width() as usize;
@@ -385,7 +439,7 @@ fn convert_one(
     cancelled: &AtomicBool,
 ) -> Result<ControlFlow<(), CompletedConversion>, Failure> {
     let start = Instant::now();
-    let input = read_image(&source.path);
+    let input = check_input_size(&source.path).and_then(|()| read_image(&source.path));
     let read = start.elapsed();
     if cancelled.load(Ordering::Relaxed) {
         return Ok(Break(()));
@@ -424,6 +478,23 @@ fn convert_one(
             processing: start.elapsed() - read,
         },
     }))
+}
+
+fn check_input_size(path: &Path) -> Result<(), Failure> {
+    let metadata = fs::metadata(path).map_err(|error| Failure {
+        label: 59,
+        detail: error.to_string(),
+    })?;
+    if !metadata.is_file() {
+        return Err(Failure {
+            label: 59,
+            detail: "Expected a regular file".into(),
+        });
+    }
+    if metadata.len() > MAX_INPUT_BYTES {
+        return Err(Failure::from(tenka_core::Error::Limits));
+    }
+    Ok(())
 }
 
 pub(crate) fn read_image(path: &Path) -> Result<Vec<u8>, Failure> {
