@@ -245,8 +245,7 @@ pub fn convert_folder(
             let subfolder = create_output_subfolder(destination, relative)
                 .map_err(|error| FileError::Destination(io::Error::other(error)))?;
             if source_policy == SourcePolicy::DeleteAfterSave {
-                sync_directory_chain(destination, relative)
-                    .map_err(FileError::Destination)?;
+                sync_directory_chain(destination, relative).map_err(FileError::Destination)?;
             }
             Ok(subfolder)
         });

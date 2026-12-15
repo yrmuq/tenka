@@ -560,8 +560,8 @@ impl Source {
             return Ok(smaller);
         }
 
-        let mut smallest = baseline
-            .expect("baseline is still available when no smaller candidate fit");
+        let mut smallest =
+            baseline.expect("baseline is still available when no smaller candidate fit");
         search.max_bytes = smallest.bytes.len();
         search.detailed = true;
         search.exhaustive = true;

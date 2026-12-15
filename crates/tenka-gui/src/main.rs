@@ -82,7 +82,10 @@ fn run() -> eframe::Result {
         }
         Some(_) => {
             let arg = command.unwrap_or_default();
-            eprintln!("[E223] Unknown command or option: {}", arg.to_string_lossy());
+            eprintln!(
+                "[E223] Unknown command or option: {}",
+                arg.to_string_lossy()
+            );
             cli::print_help();
             std::process::exit(2);
         }
@@ -834,16 +837,17 @@ impl Tenka {
     }
 
     fn poll_folder_requests(&mut self) {
-        self.folder_requests.retain(|request| match request.try_recv() {
-            Ok(result) => {
-                if let Err(error) = result {
-                    self.folder_failure = Some(error);
+        self.folder_requests
+            .retain(|request| match request.try_recv() {
+                Ok(result) => {
+                    if let Err(error) = result {
+                        self.folder_failure = Some(error);
+                    }
+                    false
                 }
-                false
-            }
-            Err(TryRecvError::Empty) => true,
-            Err(TryRecvError::Disconnected) => false,
-        });
+                Err(TryRecvError::Empty) => true,
+                Err(TryRecvError::Disconnected) => false,
+            });
     }
 
     fn start_conversion(&mut self, context: &Context) {
@@ -1101,9 +1105,8 @@ impl Tenka {
         };
         ui.painter().vline(split, table.y_range(), divider_stroke);
         if divider.dragged() {
-            self.file_column_fraction = (file_width + divider.drag_delta().x)
-                .clamp(min_width, max_width)
-                / table.width();
+            self.file_column_fraction =
+                (file_width + divider.drag_delta().x).clamp(min_width, max_width) / table.width();
             ui.ctx().request_repaint();
         }
         // The current batch addresses its entries by index. Only remove rows after it completes.
@@ -1120,8 +1123,7 @@ impl Tenka {
         }
         if let Some(path) = reveal_path {
             self.folder_failure = None;
-            self.folder_requests
-                .push(jobs::reveal_file(ui.ctx(), path));
+            self.folder_requests.push(jobs::reveal_file(ui.ctx(), path));
         }
     }
 
@@ -1223,9 +1225,8 @@ impl Tenka {
     }
 
     fn add_inputs(&mut self, files: impl IntoIterator<Item = InputFile>) {
-        let normalize = |path: &Path| {
-            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-        };
+        let normalize =
+            |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let mut known: HashSet<_> = self
             .queue
             .iter()
@@ -1455,12 +1456,7 @@ fn theme_id(theme: ThemePreference) -> u16 {
     }
 }
 
-fn empty_drop_area(
-    ui: &mut Ui,
-    hint: &str,
-    button_label: &str,
-    enabled: bool,
-) -> egui::Response {
+fn empty_drop_area(ui: &mut Ui, hint: &str, button_label: &str, enabled: bool) -> egui::Response {
     let (area, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
     ui.painter().rect_stroke(
         area,

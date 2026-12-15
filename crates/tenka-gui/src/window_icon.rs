@@ -43,8 +43,7 @@ fn cleanup_host_owned_desktop() {
 
 fn remove_owned_desktop(applications: &Path) {
     let desktop = applications.join(DESKTOP_FILE);
-    if fs::read_to_string(&desktop)
-        .is_ok_and(|text| text.lines().any(|line| line == OWNER_MARKER))
+    if fs::read_to_string(&desktop).is_ok_and(|text| text.lines().any(|line| line == OWNER_MARKER))
     {
         let _ = fs::remove_file(desktop);
     }
@@ -141,7 +140,10 @@ mod tests {
         let installed_root = tempfile::tempdir().unwrap();
         fs::create_dir_all(installed_root.path().join("applications")).unwrap();
         fs::write(
-            installed_root.path().join("applications").join(DESKTOP_FILE),
+            installed_root
+                .path()
+                .join("applications")
+                .join(DESKTOP_FILE),
             "[Desktop Entry]\nName=Tenka\n",
         )
         .unwrap();

@@ -102,9 +102,8 @@ fn entries(catalog: &'static str) -> impl Iterator<Item = (u16, &'static str, &'
         .lines()
         .filter_map(|line| {
             let (id, body) = line.split_once('=')?;
-            let (original, translation) = body
-                .split_once(" = ")
-                .or_else(|| body.split_once('='))?;
+            let (original, translation) =
+                body.split_once(" = ").or_else(|| body.split_once('='))?;
             Some((id.trim().parse().ok()?, original.trim(), translation.trim()))
         })
 }

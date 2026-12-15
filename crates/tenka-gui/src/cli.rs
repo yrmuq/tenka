@@ -216,7 +216,10 @@ fn run_conversion(command: Command) -> (i32, Value) {
         }
     });
     if let Some(error) = progress_error {
-        let _ = writeln!(io::stderr(), "[E237] Could not write JSON progress: {error}");
+        let _ = writeln!(
+            io::stderr(),
+            "[E237] Could not write JSON progress: {error}"
+        );
     }
     let report = match report {
         Ok(report) => report,
