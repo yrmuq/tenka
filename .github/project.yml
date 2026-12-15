@@ -1,0 +1,38 @@
+profile: desktop
+name: Tenka
+id: io.github.yrmuq.tenka
+ecosystem: cargo
+architectures: [x86_64]
+formats: [appimage, flatpak]
+versions: [VERSION, Cargo.toml, Cargo.lock]
+inputs:
+  - Cargo.toml
+  - Cargo.lock
+  - crates/tenka-core/Cargo.toml
+  - crates/tenka-gui/Cargo.toml
+  - packaging/check.sh
+  - packaging/collect-notices.py
+  - packaging/io.github.yrmuq.tenka.desktop
+  - packaging/appimage/build.sh
+  - packaging/appimage/check.sh
+  - packaging/flatpak/build.sh
+  - packaging/flatpak/test.sh
+  - packaging/flatpak/upgrade.sh
+  - packaging/tests/gear-lever.sh
+  - .github/flatpak/io.github.yrmuq.tenka.yml
+  - .github/flatpak/io.github.yrmuq.tenka.metainfo.xml
+commands:
+  check: sh packaging/check.sh
+  appimage: sh packaging/appimage/build.sh && sh packaging/appimage/check.sh
+  flatpak: sh packaging/flatpak/build.sh "$ARCH" "$CHANNEL"
+  test: sh packaging/flatpak/test.sh "$CHANNEL"
+  upgrade: sh packaging/flatpak/upgrade.sh
+  gear: sh packaging/tests/gear-lever.sh
+desktop:
+  title: Tenka
+  manifest: .github/flatpak/io.github.yrmuq.tenka.yml
+  remote: tenka
+  key: tenka.gpg
+  key_sha256: f2b8167e261d03f911a57fb1bcef148248fbe2a651e3b3664c32cca100b3b53c
+  url: https://yrmuq.github.io/tenka/flatpak/
+  config: io.github.yrmuq.tenka/app.ron

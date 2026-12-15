@@ -10,16 +10,42 @@ const DESKTOP_FILE: &str = "io.github.yrmuq.tenka.desktop";
 const OWNER_MARKER: &str = "X-Tenka-WindowIcon=true";
 
 pub(crate) fn register_appimage_icon() {
-    if env::var_os("APPDIR").is_none()
-        || (env::var_os("WAYLAND_DISPLAY").is_none() && env::var_os("WAYLAND_SOCKET").is_none())
-    {
+    if env::var_os("APPDIR").is_none() {
+        cleanup_host_owned_desktop();
+        return;
+    }
+    if env::var_os("WAYLAND_DISPLAY").is_none() && env::var_os("WAYLAND_SOCKET").is_none() {
         return;
     }
     if let Some(data) = eframe::storage_dir(APP_ID) {
         let system_dirs = env::var_os("XDG_DATA_DIRS")
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-        let _ = register_icon(&data, env::split_paths(&system_dirs));
+        let mut dirs: Vec<PathBuf> = env::split_paths(&system_dirs).collect();
+        if let Some(data_home) = data.parent() {
+            dirs.push(data_home.join("flatpak/exports/share"));
+        }
+        dirs.push(PathBuf::from("/var/lib/flatpak/exports/share"));
+        let _ = register_icon(&data, dirs);
+    }
+}
+
+fn cleanup_host_owned_desktop() {
+    if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
+        remove_owned_desktop(&PathBuf::from(home).join(".local/share/applications"));
+    }
+    if let Some(data_home) =
+        eframe::storage_dir(APP_ID).and_then(|dir| dir.parent().map(Path::to_path_buf))
+    {
+        remove_owned_desktop(&data_home.join("applications"));
+    }
+}
+
+fn remove_owned_desktop(applications: &Path) {
+    let desktop = applications.join(DESKTOP_FILE);
+    if fs::read_to_string(&desktop).is_ok_and(|text| text.lines().any(|line| line == OWNER_MARKER))
+    {
+        let _ = fs::remove_file(desktop);
     }
 }
 
@@ -29,17 +55,19 @@ fn register_icon(data: &Path, system_dirs: impl IntoIterator<Item = PathBuf>) ->
     };
     let applications = data_home.join("applications");
     let desktop = applications.join(DESKTOP_FILE);
-    let existing = match fs::read_to_string(&desktop) {
-        Ok(text) if text.lines().any(|line| line == OWNER_MARKER) => true,
+    let has_installed_desktop = system_dirs
+        .into_iter()
+        .any(|dir| dir.is_absolute() && dir.join("applications").join(DESKTOP_FILE).is_file());
+    let existing_text = match fs::read_to_string(&desktop) {
+        Ok(text) if text.lines().any(|line| line == OWNER_MARKER) => Some(text),
         Ok(_) => return Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    if !existing
-        && system_dirs
-            .into_iter()
-            .any(|dir| dir.is_absolute() && dir.join("applications").join(DESKTOP_FILE).is_file())
-    {
+    if has_installed_desktop {
+        if existing_text.is_some() {
+            let _ = fs::remove_file(&desktop);
+        }
         return Ok(());
     }
 
@@ -53,18 +81,22 @@ fn register_icon(data: &Path, system_dirs: impl IntoIterator<Item = PathBuf>) ->
         png.write_all(APP_ICON)?;
         png.persist(&icon)?;
     }
-    if !existing {
+    let escaped_icon = icon_name
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r");
+    let expected_line = format!("Icon={escaped_icon}");
+    let needs_desktop = existing_text
+        .as_deref()
+        .is_none_or(|text| !text.lines().any(|line| line == expected_line));
+    if needs_desktop {
         fs::create_dir_all(&applications)?;
-        let icon_name = icon_name
-            .replace('\\', "\\\\")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r");
         let mut entry = tempfile::NamedTempFile::new_in(&applications)?;
         writeln!(
             entry,
-            "[Desktop Entry]\nType=Application\nName=Tenka\nExec=tenka\nIcon={icon_name}\nNoDisplay=true\n{OWNER_MARKER}"
+            "[Desktop Entry]\nType=Application\nName=Tenka\nExec=tenka\n{expected_line}\nNoDisplay=true\n{OWNER_MARKER}"
         )?;
-        entry.persist_noclobber(desktop)?;
+        entry.persist(&desktop)?;
     }
     Ok(())
 }
@@ -91,8 +123,37 @@ mod tests {
         register_icon(&data, []).unwrap();
         assert_eq!(fs::read(&icon).unwrap(), APP_ICON);
 
-        fs::write(&desktop, "[Desktop Entry]\nIcon=custom\n").unwrap();
+        // Stale Icon= path in an owned entry is updated automatically.
+        fs::write(
+            &desktop,
+            format!("[Desktop Entry]\nIcon=/stale/icon.png\nNoDisplay=true\n{OWNER_MARKER}\n"),
+        )
+        .unwrap();
         register_icon(&data, []).unwrap();
+        assert!(
+            fs::read_to_string(&desktop)
+                .unwrap()
+                .contains(&format!("Icon={}", icon.display()))
+        );
+
+        // When a real launcher is installed, our owned shadow file is removed.
+        let installed_root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(installed_root.path().join("applications")).unwrap();
+        fs::write(
+            installed_root
+                .path()
+                .join("applications")
+                .join(DESKTOP_FILE),
+            "[Desktop Entry]\nName=Tenka\n",
+        )
+        .unwrap();
+        register_icon(&data, [installed_root.path().to_owned()]).unwrap();
+        assert!(!desktop.exists());
+
+        // Non-owned launchers are never touched or deleted.
+        fs::create_dir_all(&applications).unwrap();
+        fs::write(&desktop, "[Desktop Entry]\nIcon=custom\n").unwrap();
+        register_icon(&data, [installed_root.path().to_owned()]).unwrap();
         assert_eq!(
             fs::read_to_string(&desktop).unwrap(),
             "[Desktop Entry]\nIcon=custom\n"

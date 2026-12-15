@@ -67,7 +67,30 @@ fn run() -> eframe::Result {
             cli::print_help();
             return Ok(());
         }
-        _ => {}
+        Some("--compare") => {
+            #[cfg(target_os = "linux")]
+            window_icon::register_appimage_icon();
+            let icon = eframe::icon_data::from_png_bytes(APP_ICON)
+                .expect("the embedded Tenka icon is valid PNG");
+            let language = args
+                .next()
+                .and_then(|value| value.into_string().ok())
+                .unwrap_or_else(|| "system".into());
+            let theme = args.next();
+            let theme = parse_theme(theme.as_deref().and_then(OsStr::to_str));
+            return comparison::run(icon, &language, theme, args.map(PathBuf::from).collect());
+        }
+        Some("--window") => {}
+        Some(_) => {
+            let arg = command.unwrap_or_default();
+            eprintln!(
+                "[E223] Unknown command or option: {}",
+                arg.to_string_lossy()
+            );
+            cli::print_help();
+            std::process::exit(2);
+        }
+        None => {}
     }
 
     #[cfg(target_os = "linux")]
@@ -75,15 +98,6 @@ fn run() -> eframe::Result {
 
     let icon =
         eframe::icon_data::from_png_bytes(APP_ICON).expect("the embedded Tenka icon is valid PNG");
-    if command.as_deref() == Some(OsStr::new("--compare")) {
-        let language = args
-            .next()
-            .and_then(|value| value.into_string().ok())
-            .unwrap_or_else(|| "system".into());
-        let theme = args.next();
-        let theme = parse_theme(theme.as_deref().and_then(OsStr::to_str));
-        return comparison::run(icon, &language, theme, args.map(PathBuf::from).collect());
-    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id(APP_ID)
@@ -158,7 +172,9 @@ struct Tenka {
     format: OutputFormat,
     mode: OptimizationMode,
     folder_failure: Option<Failure>,
-    folder_request: Option<Receiver<Result<(), Failure>>>,
+    folder_requests: Vec<Receiver<Result<(), Failure>>>,
+    folder_picker: Option<(Receiver<Option<PathBuf>>, bool)>,
+    add_dialog: Option<Receiver<Vec<PathBuf>>>,
     worker: Option<Batch>,
     batch_summary: Summary,
     completed_summary: Option<Summary>,
@@ -208,12 +224,19 @@ impl Tenka {
                 };
             });
         }
+        let mut window_size = WindowSize::new();
+        window_size.load(context.storage);
+        if window_size.uppercase_title() {
+            context
+                .egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Title(app_title(true).into()));
+        }
         let (scan_requests, scanned_inputs) = jobs::input_scanner(&context.egui_ctx);
         Self {
             catalog: Catalog::new(&language),
             about: about::About::default(),
             image_info: image_info::ImageInfo::default(),
-            window_size: WindowSize::new(),
+            window_size,
             language,
             theme,
             system_theme: theme::SystemTheme::new(&context.egui_ctx),
@@ -228,7 +251,9 @@ impl Tenka {
             format,
             mode,
             folder_failure: None,
-            folder_request: None,
+            folder_requests: Vec::new(),
+            folder_picker: None,
+            add_dialog: None,
             worker: None,
             batch_summary: Summary::default(),
             completed_summary: None,
@@ -386,7 +411,7 @@ impl Tenka {
                 let busy = self.worker.is_some();
                 let button = Rect::from_center_size(strip.center(), ADD_IMAGES_SIZE);
                 let add = ui.put(button, |ui: &mut Ui| {
-                    add_images_button(ui, self.label(150), !busy)
+                    add_images_button(ui, self.label(150), !busy && self.add_dialog.is_none())
                 });
                 self.show_add_menu(&add);
                 let pending = self.pending_count();
@@ -546,17 +571,18 @@ impl Tenka {
             .as_deref()
             .map(path_label)
             .unwrap_or_else(|| self.label(10).into());
+        let picking = self.folder_picker.is_some();
         if ui
             .put(center.translate(-offset), |ui: &mut Ui| {
                 match &self.folder {
-                    Some(path) => icons::output_folder(ui, file_name(path), !busy),
-                    None => ui.add_enabled(!busy, Button::new(self.label(9))),
+                    Some(path) => icons::output_folder(ui, file_name(path), !busy && !picking),
+                    None => ui.add_enabled(!busy && !picking, Button::new(self.label(9))),
                 }
             })
             .on_hover_text(destination)
             .clicked()
         {
-            self.pick_output_folder(ui.ctx());
+            self.start_output_folder_picker(ui.ctx(), false);
         }
         if ui
             .put(center, |ui: &mut Ui| {
@@ -568,7 +594,7 @@ impl Tenka {
                     )
                 } else {
                     ui.add_enabled(
-                        pending > 0 && self.scans_pending == 0,
+                        pending > 0 && self.scans_pending == 0 && !picking,
                         Button::new(RichText::new(self.label(22)).color(theme::ACCENT_TEXT))
                             .fill(theme::CONVERT_ACCENT),
                     )
@@ -578,8 +604,10 @@ impl Tenka {
         {
             if let Some(worker) = &self.worker {
                 worker.cancelled.store(true, Ordering::Relaxed);
-            } else if self.folder.is_some() || self.pick_output_folder(ui.ctx()) {
+            } else if self.folder.is_some() {
                 self.start_conversion(ui.ctx());
+            } else {
+                self.start_output_folder_picker(ui.ctx(), true);
             }
         }
         let busy = self.worker.is_some();
@@ -588,6 +616,8 @@ impl Tenka {
                 ui.add_enabled(
                     !busy
                         && self.scans_pending == 0
+                        && !picking
+                        && self.add_dialog.is_none()
                         && (!self.queue.is_empty() || self.folder.is_some()),
                     Button::new(self.label(23)),
                 )
@@ -600,7 +630,7 @@ impl Tenka {
             self.completed_summary = None;
             self.folder = None;
             self.folder_failure = None;
-            self.folder_request = None;
+            self.folder_requests.clear();
             ui.ctx().request_repaint();
         }
         ui.add_space((actions.bottom() + ACTION_GAP - ui.next_widget_position().y).max(0.0));
@@ -612,7 +642,12 @@ impl Tenka {
         }
         if self.queue.is_empty() {
             let hint = self.label(if self.scans_pending > 0 { 149 } else { 152 });
-            let add = empty_drop_area(ui, hint, self.label(150));
+            let add = empty_drop_area(
+                ui,
+                hint,
+                self.label(150),
+                !busy && self.add_dialog.is_none(),
+            );
             self.show_add_menu(&add);
         } else {
             self.show_queue(ui, busy);
@@ -657,7 +692,8 @@ impl Tenka {
         let (open_errors, open_folder) = response.inner;
         if open_folder && let Some(folder) = summary.folder() {
             self.folder_failure = None;
-            self.folder_request = Some(jobs::open_folder(context, folder.to_owned()));
+            self.folder_requests
+                .push(jobs::open_folder(context, folder.to_owned()));
         }
         if open_errors || open_folder || response.should_close() {
             self.completed_summary = None;
@@ -760,18 +796,59 @@ impl Tenka {
         })
     }
 
-    fn pick_output_folder(&mut self, context: &Context) -> bool {
-        let mut dialog = rfd::FileDialog::new();
-        if let Some(directory) = self.output_dialog_directory() {
-            dialog = dialog.set_directory(directory);
+    fn start_output_folder_picker(&mut self, context: &Context, start_after_pick: bool) {
+        if self.folder_picker.is_some() {
+            return;
         }
-        let Some(folder) = dialog.pick_folder() else {
-            return false;
-        };
-        self.folder = Some(folder);
-        self.folder_failure = None;
-        context.request_repaint();
-        true
+        let directory = self.output_dialog_directory().map(Path::to_path_buf);
+        self.folder_picker = Some((jobs::pick_folder(context, directory), start_after_pick));
+    }
+
+    fn poll_dialogs(&mut self, context: &Context) {
+        if let Some((receiver, start_after_pick)) = &self.folder_picker {
+            let start_after_pick = *start_after_pick;
+            match receiver.try_recv() {
+                Ok(Some(folder)) => {
+                    self.folder_picker = None;
+                    self.folder = Some(folder);
+                    self.folder_failure = None;
+                    if start_after_pick
+                        && self.worker.is_none()
+                        && self.scans_pending == 0
+                        && self.pending_count() > 0
+                    {
+                        self.start_conversion(context);
+                    }
+                    context.request_repaint();
+                }
+                Ok(None) | Err(TryRecvError::Disconnected) => self.folder_picker = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(receiver) = &self.add_dialog {
+            match receiver.try_recv() {
+                Ok(paths) => {
+                    self.add_dialog = None;
+                    self.scan_paths(paths);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.add_dialog = None,
+            }
+        }
+    }
+
+    fn poll_folder_requests(&mut self) {
+        self.folder_requests
+            .retain(|request| match request.try_recv() {
+                Ok(result) => {
+                    if let Err(error) = result {
+                        self.folder_failure = Some(error);
+                    }
+                    false
+                }
+                Err(TryRecvError::Empty) => true,
+                Err(TryRecvError::Disconnected) => false,
+            });
     }
 
     fn start_conversion(&mut self, context: &Context) {
@@ -828,10 +905,10 @@ impl Tenka {
             table.max.x -= scroll_style.allocated_width();
         }
         let action_width = (table.width() * 0.1).max(2.0 * ROW_ACTION_SIZE.x);
-        let output_end = table.width() - action_width;
+        let output_end = (table.width() - action_width).max(0.0);
         let min_width = MIN_COLUMN_WIDTH.min(output_end * 0.5);
-        let file_width =
-            (table.width() * self.file_column_fraction).clamp(min_width, output_end - min_width);
+        let max_width = (output_end - min_width).max(min_width);
+        let file_width = (table.width() * self.file_column_fraction).clamp(min_width, max_width);
         let split = table.left() + file_width;
         let output_end_x = table.left() + output_end;
         let preview_end = (output_end_x + table.right()) * 0.5;
@@ -862,12 +939,11 @@ impl Tenka {
             )
         };
         let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
-        let header = Rect::from_min_size(
-            table.min,
-            egui::vec2(output_end, HEADER_HEIGHT.min(table.height())),
-        );
+        let header_height = HEADER_HEIGHT.min(table.height());
+        let header_full = Rect::from_min_size(table.min, egui::vec2(table.width(), header_height));
+        let header = Rect::from_min_size(table.min, egui::vec2(output_end, header_height));
         ui.painter()
-            .rect_filled(header, 0, ui.visuals().faint_bg_color);
+            .rect_filled(header_full, 0, ui.visuals().faint_bg_color);
         for (cell, title) in column_rects(header).into_iter().zip([28, 76]) {
             queue_cell(ui, cell, |ui| {
                 ui.strong(self.label(title));
@@ -1008,7 +1084,7 @@ impl Tenka {
             );
         });
         ui.painter()
-            .rect_stroke(header, 0, stroke, egui::StrokeKind::Inside);
+            .rect_stroke(header_full, 0, stroke, egui::StrokeKind::Inside);
         ui.painter()
             .rect_stroke(body, 0, stroke, egui::StrokeKind::Inside);
         ui.painter().vline(output_end_x, body.y_range(), stroke);
@@ -1030,14 +1106,14 @@ impl Tenka {
         };
         ui.painter().vline(split, table.y_range(), divider_stroke);
         if divider.dragged() {
-            self.file_column_fraction = (file_width + divider.drag_delta().x)
-                .clamp(min_width, output_end - min_width)
-                / table.width();
+            self.file_column_fraction =
+                (file_width + divider.drag_delta().x).clamp(min_width, max_width) / table.width();
             ui.ctx().request_repaint();
         }
         // The current batch addresses its entries by index. Only remove rows after it completes.
         if let Some(index) = remove {
             self.queue.remove(index);
+            self.finish_summary();
             ui.ctx().request_repaint();
         }
         if let Some(paths) = compare {
@@ -1048,7 +1124,7 @@ impl Tenka {
         }
         if let Some(path) = reveal_path {
             self.folder_failure = None;
-            self.folder_request = Some(jobs::reveal_file(ui.ctx(), path));
+            self.folder_requests.push(jobs::reveal_file(ui.ctx(), path));
         }
     }
 
@@ -1093,22 +1169,24 @@ impl Tenka {
     }
 
     fn show_add_menu(&mut self, button: &egui::Response) {
-        let selection = egui::Popup::menu(button).show(|ui| {
+        let context = button.ctx.clone();
+        egui::Popup::menu(button).show(|ui| {
+            if self.add_dialog.is_some() {
+                ui.close();
+                return;
+            }
             if ui.button(self.label(151)).clicked() {
                 ui.close();
-                rfd::FileDialog::new()
-                    .add_filter(self.label(65), jobs::IMAGE_EXTENSIONS)
-                    .pick_files()
+                self.add_dialog = Some(jobs::pick_images(
+                    &context,
+                    self.label(65).into(),
+                    jobs::IMAGE_EXTENSIONS,
+                ));
             } else if ui.button(self.label(144)).clicked() {
                 ui.close();
-                rfd::FileDialog::new().pick_folder().map(|path| vec![path])
-            } else {
-                None
+                self.add_dialog = Some(jobs::pick_folder_paths(&context));
             }
         });
-        if let Some(paths) = selection.and_then(|menu| menu.inner) {
-            self.scan_paths(paths);
-        }
     }
 
     fn scan_paths(&mut self, paths: Vec<PathBuf>) {
@@ -1148,14 +1226,16 @@ impl Tenka {
     }
 
     fn add_inputs(&mut self, files: impl IntoIterator<Item = InputFile>) {
+        let normalize =
+            |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let mut known: HashSet<_> = self
             .queue
             .iter()
-            .map(|entry| entry.input.path.clone())
+            .map(|entry| normalize(&entry.input.path))
             .collect();
         let entries: Vec<_> = files
             .into_iter()
-            .filter(|input| known.insert(input.path.clone()))
+            .filter(|input| known.insert(normalize(&input.path)))
             .map(|input| QueueEntry {
                 input,
                 size: Arc::new(OnceLock::new()),
@@ -1294,17 +1374,14 @@ impl eframe::App for Tenka {
         let context = &ui.ctx().clone();
         self.window_size.update(context);
         self.system_theme.apply(context, self.theme);
-        self.scan_paths(take_dropped_paths(context));
+        self.poll_dialogs(context);
+        let dropped = take_dropped_paths(context);
+        if self.worker.is_none() {
+            self.scan_paths(dropped);
+        }
         self.poll_scans();
         self.poll_worker();
-        if let Some(result) = self
-            .folder_request
-            .as_ref()
-            .and_then(|request| request.try_recv().ok())
-        {
-            self.folder_failure = result.err();
-            self.folder_request = None;
-        }
+        self.poll_folder_requests();
         let previous_language = self.language.clone();
         let previous_theme = self.theme;
         self.header(ui);
@@ -1352,6 +1429,7 @@ impl eframe::App for Tenka {
             OptimizationMode::Cheap => "cheap",
         };
         storage.set_string("optimization_mode", mode.into());
+        self.window_size.save(storage);
     }
 }
 
@@ -1379,7 +1457,7 @@ fn theme_id(theme: ThemePreference) -> u16 {
     }
 }
 
-fn empty_drop_area(ui: &mut Ui, hint: &str, button_label: &str) -> egui::Response {
+fn empty_drop_area(ui: &mut Ui, hint: &str, button_label: &str, enabled: bool) -> egui::Response {
     let (area, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
     ui.painter().rect_stroke(
         area,
@@ -1397,7 +1475,7 @@ fn empty_drop_area(ui: &mut Ui, hint: &str, button_label: &str) -> egui::Respons
                 + ADD_IMAGES_SIZE.y;
             ui.add_space(((area.height() - content_height) * 0.5).max(0.0));
             ui.label(hint);
-            add_images_button(ui, button_label, true)
+            add_images_button(ui, button_label, enabled)
         },
     )
     .inner
@@ -1527,6 +1605,17 @@ mod tests {
         assert_eq!(restarted.mode, OptimizationMode::Cheap);
         assert_eq!(restarted.format, OutputFormat::Webp);
         assert_eq!(restarted.language, "en");
+        assert!(!restarted.window_size.uppercase_title());
+        assert_eq!(restarted.window_size.tools_position(), ToolsPosition::Right);
+
+        storage.set_string("window_resizable", "true".into());
+        storage.set_string("window_width", "900".into());
+        storage.set_string("window_height", "640".into());
+        storage.set_string("uppercase_title", "true".into());
+        storage.set_string("tools_position", "center".into());
+        let custom = start(&storage);
+        assert!(custom.window_size.uppercase_title());
+        assert_eq!(custom.window_size.tools_position(), ToolsPosition::Center);
     }
 
     #[test]
@@ -1709,7 +1798,7 @@ mod tests {
             output.viewport_output[&egui::ViewportId::ROOT]
                 .commands
                 .iter()
-                .any(|command| matches!(command, egui::ViewportCommand::Resizable(false)))
+                .any(|command| matches!(command, egui::ViewportCommand::Resizable(true)))
         );
 
         let title_toggle = text_position(&render(Vec::new()), "Use uppercase app title").unwrap();
@@ -1725,7 +1814,7 @@ mod tests {
         assert!(
             commands
                 .iter()
-                .any(|command| matches!(command, egui::ViewportCommand::Resizable(true)))
+                .any(|command| matches!(command, egui::ViewportCommand::Resizable(false)))
         );
         assert!(commands.iter().any(|command| matches!(command, egui::ViewportCommand::InnerSize(size) if *size == MAIN_WINDOW_SIZE)));
         assert!(commands.iter().any(

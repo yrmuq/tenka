@@ -10,7 +10,7 @@ const MAX_DIMENSION: u16 = 8192;
 pub const DEFAULT_SIZE: egui::Vec2 = egui::vec2(DEFAULT_WIDTH as f32, DEFAULT_HEIGHT as f32);
 pub const MIN_SIZE: egui::Vec2 = egui::vec2(MIN_WIDTH as f32, MIN_HEIGHT as f32);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToolsPosition {
     Left,
     Center,
@@ -27,7 +27,7 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            resizable: true,
+            resizable: false,
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
         }
@@ -72,6 +72,59 @@ impl WindowSize {
 
     pub(crate) fn tools_position(&self) -> ToolsPosition {
         self.tools_position
+    }
+
+    pub(crate) fn load(&mut self, storage: Option<&dyn eframe::Storage>) {
+        let Some(storage) = storage else {
+            return;
+        };
+        if let Some(resizable) = storage.get_string("window_resizable") {
+            match resizable.as_str() {
+                "true" => self.settings.resizable = true,
+                "false" => self.settings.resizable = false,
+                _ => {}
+            }
+        }
+        if let Some(width) = storage
+            .get_string("window_width")
+            .and_then(|value| value.parse().ok())
+        {
+            self.settings.width = width;
+        }
+        if let Some(height) = storage
+            .get_string("window_height")
+            .and_then(|value| value.parse().ok())
+        {
+            self.settings.height = height;
+        }
+        self.settings.clamp_size();
+        if let Some(uppercase) = storage.get_string("uppercase_title") {
+            match uppercase.as_str() {
+                "true" => self.uppercase_title = true,
+                "false" => self.uppercase_title = false,
+                _ => {}
+            }
+        }
+        if let Some(position) = storage.get_string("tools_position") {
+            self.tools_position = match position.as_str() {
+                "left" => ToolsPosition::Left,
+                "center" => ToolsPosition::Center,
+                _ => ToolsPosition::Right,
+            };
+        }
+    }
+
+    pub(crate) fn save(&self, storage: &mut dyn eframe::Storage) {
+        storage.set_string("window_resizable", self.settings.resizable.to_string());
+        storage.set_string("window_width", self.settings.width.to_string());
+        storage.set_string("window_height", self.settings.height.to_string());
+        storage.set_string("uppercase_title", self.uppercase_title.to_string());
+        let position = match self.tools_position {
+            ToolsPosition::Left => "left",
+            ToolsPosition::Center => "center",
+            ToolsPosition::Right => "right",
+        };
+        storage.set_string("tools_position", position.into());
     }
 
     fn apply(&mut self, context: &Context) {

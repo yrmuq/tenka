@@ -46,19 +46,10 @@ The desktop interface displays the stable error ID. CLI JSON includes the same I
 | `E176` | The update checker stopped unexpectedly |  |
 | `E196` | Could not load image information |  |
 | `E200` | Could not open the image in the default viewer |  |
-| `E201` | A development AppImage contains stable update metadata. |  |
 | `E205` | GitHub returned an invalid release version |  |
 | `E206` | GitHub returned a release outside the stable channel |  |
 | `E207` | The image comparison loader stopped |  |
 | `E209` | Tenka could not initialize its desktop window. | |
-| `E211` | The security PR lacks an advisory that the scan can verify. |  |
-| `E212` | The referenced advisory still affects the proposed dependency update. |  |
-| `E213` | The security report SHA differs from the scan job's SHA. |  |
-| `E214` | The updater checkout differs from the scanned commit. |  |
-| `E215` | The report's Git tree differs from the scanned commit's tree. |  |
-| `E216` | The main branch advanced after the scan. |  |
-| `E217` | The update candidate is missing from the scanned Rust lockfile. |  |
-| `E218` | No released fix could be selected under the Cargo manifests. |  |
 | `E220` | The CLI output flag has no directory argument. | `invalid_arguments` |
 | `E221` | The CLI format argument is missing or unsupported. | `invalid_arguments` |
 | `E222` | The CLI compression mode is missing or unsupported. | `invalid_arguments` |
@@ -77,3 +68,17 @@ The desktop interface displays the stable error ID. CLI JSON includes the same I
 | `E235` | An entry in the source folder could not be read. | `read_folder_entry` |
 | `E236` | The CLI could not write its final JSON report. |  |
 | `E237` | The CLI could not write its JSON progress stream. |  |
+
+## Deprecated
+
+| Code | Meaning / Cause | Retired reason |
+| --- | --- | --- |
+| `E201` | A development AppImage contains stable update metadata. | Replaced by shared `yrmuq/.github` AppImage metadata check |
+| `E211` | The security PR lacks an advisory that the scan can verify. | Replaced by shared `yrmuq/.github` Trivy/Renovate flow |
+| `E212` | The referenced advisory still affects the proposed dependency update. | Replaced by shared `yrmuq/.github` Trivy/Renovate flow |
+| `E213` | The security report SHA differs from the scan job's SHA. | Replaced by shared `yrmuq/.github` Trivy/Renovate flow |
+| `E214` | The updater checkout differs from the scanned commit. | Replaced by shared `yrmuq/.github` Trivy/Renovate flow |
+| `E215` | The report's Git tree differs from the scanned commit's tree. | Replaced by shared `yrmuq/.github` Trivy/Renovate flow |
+| `E216` | The main branch advanced after the scan. | Replaced by shared `yrmuq/.github` Trivy/Renovate flow |
+| `E217` | The update candidate is missing from the scanned Rust lockfile. | Replaced by shared `yrmuq/.github` Trivy/Renovate flow |
+| `E218` | No released fix could be selected under the Cargo manifests. | Replaced by shared `yrmuq/.github` Trivy/Renovate flow |

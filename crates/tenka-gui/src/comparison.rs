@@ -117,6 +117,7 @@ pub fn run(
                 images: Vec::new(),
                 next: 0,
                 loading: None,
+                picker: None,
                 camera: Camera::default(),
                 split: true,
             };
@@ -134,6 +135,7 @@ struct Comparison {
     images: Vec<Entry>,
     next: usize,
     loading: Option<Receiver<Result<ComparisonPixels, Failure>>>,
+    picker: Option<Receiver<Vec<PathBuf>>>,
     camera: Camera,
     split: bool,
 }
@@ -160,15 +162,28 @@ impl Comparison {
         }));
     }
 
-    fn pick_images(&mut self) {
-        if let Some(files) = rfd::FileDialog::new()
-            .add_filter(
-                "JPEG / PNG / WebP / JPEG XL",
-                &["jpg", "jpeg", "png", "webp", "jxl"],
-            )
-            .pick_files()
-        {
-            self.add(files);
+    fn pick_images(&mut self, context: &Context) {
+        if self.picker.is_some() {
+            return;
+        }
+        self.picker = Some(jobs::pick_images(
+            context,
+            "JPEG / PNG / WebP / JPEG XL".into(),
+            &["jpg", "jpeg", "png", "webp", "jxl"],
+        ));
+    }
+
+    fn poll_picker(&mut self) {
+        let Some(receiver) = &self.picker else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(files) => {
+                self.picker = None;
+                self.add(files);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.picker = None,
         }
     }
 
@@ -228,25 +243,21 @@ impl Comparison {
             );
             if ui
                 .scope_builder(egui::UiBuilder::new().max_rect(drop_area), |ui| {
-                    empty_drop_area(ui, self.catalog.text(11), self.catalog.text(8))
+                    empty_drop_area(
+                        ui,
+                        self.catalog.text(11),
+                        self.catalog.text(8),
+                        self.picker.is_none(),
+                    )
                 })
                 .inner
                 .clicked()
             {
-                self.pick_images();
-                self.load_images(ui.ctx());
+                self.pick_images(ui.ctx());
             }
             return;
         }
 
-        let shared_frame = if self.split {
-            self.images.iter().find_map(|entry| match &entry.view {
-                EntryView::Image { size, .. } => Some((area, *size)),
-                _ => None,
-            })
-        } else {
-            None
-        };
         let regions = cells(area, self.images.len())
             .into_iter()
             .map(|cell| if self.split { cell } else { cell.shrink(1.0) })
@@ -256,9 +267,9 @@ impl Comparison {
             let EntryView::Image { size, .. } = &entry.view else {
                 continue;
             };
-            let (frame, size) = shared_frame.unwrap_or((region, *size));
+            let frame = if self.split { area } else { region };
             let response = ui.interact(region, ui.scope_id().with(index), Sense::drag());
-            let fitted = fit(size, frame.size());
+            let fitted = fit(*size, frame.size());
             if response.dragged_by(PointerButton::Primary) {
                 self.camera.pan(response.drag_delta(), fitted);
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -277,8 +288,8 @@ impl Comparison {
             painter.rect_filled(region, 0, ui.visuals().extreme_bg_color);
             match &entry.view {
                 EntryView::Image { size, tiles } => {
-                    let (frame, size) = shared_frame.unwrap_or((region, *size));
-                    let image = self.camera.image_rect(frame, size);
+                    let frame = if self.split { area } else { region };
+                    let image = self.camera.image_rect(frame, *size);
                     for (bounds, texture) in tiles {
                         let tile = Rect::from_min_max(
                             image.lerp_inside(bounds.min.to_vec2()),
@@ -379,6 +390,7 @@ impl eframe::App for Comparison {
             )));
         }
         self.system_theme.apply(context, self.theme);
+        self.poll_picker();
         self.add(take_dropped_paths(context));
         egui::Panel::top("comparison_controls").show(ui, |ui| {
             let (controls, _) = ui.allocate_exact_size(
@@ -397,11 +409,13 @@ impl eframe::App for Comparison {
                 && ui
                     .put(
                         Rect::from_min_size(controls.min, ADD_IMAGES_SIZE),
-                        |ui: &mut Ui| add_images_button(ui, self.catalog.text(8), true),
+                        |ui: &mut Ui| {
+                            add_images_button(ui, self.catalog.text(8), self.picker.is_none())
+                        },
                     )
                     .clicked()
             {
-                self.pick_images();
+                self.pick_images(context);
             }
         });
         self.load_images(context);
@@ -457,17 +471,27 @@ impl Camera {
     }
 
     fn zoom_at(&mut self, scroll: f32, pointer_offset: Vec2, fitted: Vec2) {
+        if fitted.x <= 0.0 || fitted.y <= 0.0 || !fitted.is_finite() {
+            return;
+        }
         let factor = (scroll * 0.01).clamp(-1.0, 1.0).exp();
         let zoom = (self.zoom * factor).clamp(1.0, 1024.0);
         let anchor = self.center + pointer_offset / (fitted * self.zoom);
-        self.center =
-            (anchor - pointer_offset / (fitted * zoom)).clamp(Vec2::ZERO, Vec2::splat(1.0));
-        self.zoom = zoom;
+        let next = anchor - pointer_offset / (fitted * zoom);
+        if next.is_finite() {
+            self.center = next.clamp(Vec2::ZERO, Vec2::splat(1.0));
+            self.zoom = zoom;
+        }
     }
 
     fn pan(&mut self, delta: Vec2, fitted: Vec2) {
-        self.center =
-            (self.center - delta / (fitted * self.zoom)).clamp(Vec2::ZERO, Vec2::splat(1.0));
+        if fitted.x <= 0.0 || fitted.y <= 0.0 || !fitted.is_finite() {
+            return;
+        }
+        let next = self.center - delta / (fitted * self.zoom);
+        if next.is_finite() {
+            self.center = next.clamp(Vec2::ZERO, Vec2::splat(1.0));
+        }
     }
 }
 
@@ -528,5 +552,15 @@ mod tests {
                 .distance(other_pointer + drag)
                 < 0.01
         );
+    }
+
+    #[test]
+    fn camera_ignores_degenerate_viewport_sizes_without_nan() {
+        let mut camera = Camera::default();
+        camera.zoom_at(20.0, vec2(10.0, 10.0), Vec2::ZERO);
+        camera.pan(vec2(5.0, -5.0), Vec2::ZERO);
+        assert!(camera.center.is_finite());
+        assert_eq!(camera.center, Vec2::splat(0.5));
+        assert_eq!(camera.zoom, 1.0);
     }
 }

@@ -29,7 +29,7 @@ modules:
       - install -Dm644 languages/English.ini /app/share/tenka/languages/English.ini
       - install -Dm644 languages/Russian.ini /app/share/tenka/languages/Russian.ini
       - install -Dm644 LICENSE /app/share/doc/tenka/LICENSE
-      - cargo metadata --offline --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu | python3 .github/scripts/collect-notices.py > /app/share/doc/tenka/THIRD_PARTY_NOTICES
+      - cargo metadata --offline --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu | python3 packaging/collect-notices.py > /app/share/doc/tenka/THIRD_PARTY_NOTICES
     sources:
       - type: dir
         path: ../../
@@ -37,4 +37,5 @@ modules:
           - .git
           - .flatpak-builder
           - dist
+          - shared-ci
           - target
