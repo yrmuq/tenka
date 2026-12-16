@@ -509,6 +509,7 @@ mod tests {
         mpo.splice(2..2, b"\xff\xe2\x00\x06MPF\0".iter().copied());
         for data in [
             original[..original.len() - 100].to_vec(),
+            [&original[..original.len() - 100], b"\xff\xd9"].concat(),
             mpo,
             original.repeat(2),
         ] {

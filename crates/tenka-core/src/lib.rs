@@ -365,10 +365,9 @@ pub fn optimize_for_conversion(
     if bytes.len() as u64 > MAX_INPUT_BYTES {
         return Err(Error::Limits);
     }
-    let jpeg = options.format == OutputFormat::JpegXl
-        && image::guess_format(bytes).is_ok_and(|format| format == ImageFormat::Jpeg);
+    let jpeg = image::guess_format(bytes).is_ok_and(|format| format == ImageFormat::Jpeg);
     let mut baseline = None;
-    let (source, tags) = if jpeg {
+    let (source, tags) = if jpeg && options.format == OutputFormat::JpegXl {
         let dimensions = raster::reversible_jpeg_dimensions(bytes)?;
         let large = raster::check_dimensions(dimensions.0, dimensions.1).is_err();
         let reversible = || encode_reversible_jpeg(bytes, dimensions, cancelled);
@@ -378,7 +377,7 @@ pub fn optimize_for_conversion(
             if mode == OptimizationMode::Best {
                 return Ok((dimensions, Some(encoded?)));
             }
-            baseline = encoded.ok();
+            baseline = jpeg_fallback(encoded)?;
             match raster::decode_large_jpeg(bytes) {
                 Ok(image) => (Source(image), Tags::read(bytes)),
                 Err(_) if baseline.is_some() => return Ok((dimensions, baseline)),
@@ -390,12 +389,24 @@ pub fn optimize_for_conversion(
             let tags = Tags::read(bytes);
             baseline = match &tags {
                 Ok(tags) => Some(jpeg_baseline(&source, tags, bytes, mode, cancelled)?),
-                Err(_) => reversible().ok(),
+                Err(_) => jpeg_fallback(reversible())?,
             };
             (source, tags)
         }
     } else {
-        (Source::decode(bytes)?, Tags::read(bytes))
+        let source = Source::decode(bytes)?;
+        if jpeg {
+            // Some decoders fill missing coefficients when EOI arrives inside a scan.
+            // Parse the scan without encoding a JPEG XL candidate for WebP.
+            let mut parser = encoder_builder().build()?;
+            let mut session = parser.jpeg_session()?;
+            match session.add_jpeg_frame(bytes) {
+                Ok(()) | Err(jpegxl_rs::EncodeError::NotSupported) => {}
+                Err(jpegxl_rs::EncodeError::BadInput) => return Err(Error::InvalidJpeg),
+                Err(error) => return Err(Error::JxlTranscode(error)),
+            }
+        }
+        (source, Tags::read(bytes))
     };
     let tags = match tags {
         Ok(tags) => tags,
@@ -416,6 +427,13 @@ pub fn optimize_for_conversion(
     );
     check_cancelled(Some(cancelled))?;
     Ok((source.dimensions(), output?))
+}
+
+fn jpeg_fallback(result: Result<Output>) -> Result<Option<Output>> {
+    match result {
+        Err(Error::JxlTranscode(_)) => Ok(None),
+        other => other.map(Some),
+    }
 }
 
 fn jpeg_baseline(
@@ -450,10 +468,10 @@ fn jpeg_baseline(
             let pixels = lossless();
             let original = jpeg.join().map_err(|_| Error::Worker)?;
             check_cancelled(Some(cancelled))?;
-            choose_lossless(pixels, original.ok())
+            choose_lossless(pixels, jpeg_fallback(original)?)
         });
     }
-    let original = reversible().ok();
+    let original = jpeg_fallback(reversible())?;
     check_cancelled(Some(cancelled))?;
     match original {
         Some(output) if output.bytes.len() <= tags.payload_size() => Ok(output),
@@ -996,7 +1014,10 @@ fn encode_reversible_jpeg(
         .maybe_parallel_runner(runner.as_ref().map(|runner| runner as &dyn ParallelRunner))
         .build()
         .and_then(|mut encoder| encoder.encode_jpeg(bytes))
-        .map_err(Error::JxlTranscode)?;
+        .map_err(|error| match error {
+            jpegxl_rs::EncodeError::BadInput => Error::InvalidJpeg,
+            other => Error::JxlTranscode(other),
+        })?;
     Ok(Output {
         bytes: encoded,
         dimensions,
