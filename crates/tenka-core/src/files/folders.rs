@@ -158,6 +158,7 @@ pub struct ImageResult {
 pub struct FolderReport {
     /// Number of supported files discovered during the scan.
     pub total: usize,
+    pub scan_complete: bool,
     pub scan_errors: Vec<ScanError>,
     pub images: Vec<ImageResult>,
     pub elapsed: Duration,
@@ -169,6 +170,9 @@ pub enum FolderProgress<'a> {
     Scanning,
     Scanned {
         total: usize,
+    },
+    ScanInterrupted {
+        discovered: usize,
     },
     Converting {
         source: &'a Path,
@@ -224,7 +228,12 @@ pub fn convert_folder(
     progress(FolderProgress::Scanning);
     let FolderScan { files, errors } = scan(&source, excluded.as_deref(), cancelled);
     let total = files.len();
-    progress(FolderProgress::Scanned { total });
+    let scan_complete = !cancelled.load(Ordering::Relaxed);
+    if scan_complete {
+        progress(FolderProgress::Scanned { total });
+    } else {
+        progress(FolderProgress::ScanInterrupted { discovered: total });
+    }
     let mut images = Vec::with_capacity(total);
     let mut interrupted = false;
     for path in files {
@@ -266,6 +275,7 @@ pub fn convert_folder(
     }
     Ok(FolderReport {
         total,
+        scan_complete,
         scan_errors: errors,
         images,
         elapsed: start.elapsed(),

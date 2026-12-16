@@ -7,6 +7,8 @@
 - Keep the user's chosen output format throughout automatic conversion.
 - Keep input dimensions in the desktop conversion window while automatic resolution reduction is hidden.
 - Keep original files in the desktop app and delete them through the file conversion API only when explicitly requested and after successfully saving the output.
+- Reject incomplete and multi-picture JPEG inputs before conversion so automatic source deletion cannot discard unseen frames or conceal decoding damage.
+- Include EXIF and XMP in candidate sizes and normalize orientation after applying it to the pixels to prevent a second rotation.
 - Keep existing output files intact to avoid overwriting earlier conversions.
 - Limit saved outputs to the selected format's full-resolution lossless size.
 - Use reversible transcoding alone for large JPEG-to-JPEG XL jobs in Best mode, and keep it as the lossless fallback when Balance or Cheap tests lossy encodes.

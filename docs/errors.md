@@ -67,7 +67,13 @@ The desktop interface displays the stable error ID. CLI JSON includes the same I
 | `E234` | The source could not be deleted after saving the output. | `delete_source` |
 | `E235` | An entry in the source folder could not be read. | `read_folder_entry` |
 | `E236` | The CLI could not write its final JSON report. |  |
-| `E237` | The CLI could not write its JSON progress stream. |  |
+| `E237` | The CLI could not write its JSON progress stream. | `write_progress` |
+| `E238` | The original could not be restored after a concurrent change. The message includes its recovery path. | `restore_source` |
+| `E239` | Incomplete or corrupt JPEG stream, or unrecognized trailing data. | |
+| `E240` | Multi-picture JPEG or MPF container. | |
+| `E243` | The comparison window would exceed its 512 MiB texture budget. Clear the window before adding more images. | |
+| `E244` | Metadata could not be carried over safely. The original is retained. | |
+| `E245` | The codec worker could not start or stopped unexpectedly. | |
 
 ## Deprecated
 

@@ -4,6 +4,8 @@
 - `crates/tenka-core/src/files.rs` converts paths into a chosen output folder and shares bounded reads and collision-safe saving with the desktop app.
 - `crates/tenka-core/src/files/folders.rs` shares folder scanning and mirrored directory creation, and reports folder conversion progress and per-file results.
 - `crates/tenka-core/src/raster.rs` handles input validation, color and orientation normalization, resizing, and reference-scale SSIMULACRA2 scoring.
+- `crates/tenka-core/src/metadata.rs` reads metadata and embeds normalized EXIF and XMP in JPEG XL and WebP candidates before size selection.
+- `crates/tenka-core/src/runner.rs` checks cancellation between libjxl parallel batches.
 - `crates/tenka-core/src/jxl_header.rs` validates JPEG XL dimensions, bit depth, and animation before decoding files for comparison.
 - `crates/tenka-gui/src/main.rs` implements the conversion window and routes batch work through a background worker.
 - `crates/tenka-gui/src/cli.rs` runs headless file and folder conversions and writes JSON progress and reports.

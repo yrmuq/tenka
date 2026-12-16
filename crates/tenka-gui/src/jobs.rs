@@ -28,14 +28,28 @@ pub use tenka_core::files::IMAGE_EXTENSIONS;
 pub struct InputFile {
     pub path: PathBuf,
     relative_folder: PathBuf,
+    pub key: PathBuf,
+    root: Option<Arc<PathBuf>>,
 }
 
 impl From<PathBuf> for InputFile {
     fn from(path: PathBuf) -> Self {
         Self {
+            key: fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
+            root: None,
             path,
             relative_folder: PathBuf::new(),
         }
+    }
+}
+
+impl InputFile {
+    pub fn is_nested_output(&self, destination: &Path) -> bool {
+        self.root.as_ref().is_some_and(|root| {
+            destination != root.as_path()
+                && destination.starts_with(root.as_path())
+                && self.key.starts_with(destination)
+        })
     }
 }
 
@@ -58,6 +72,7 @@ pub struct CompletedConversion {
 
 pub struct Conversion {
     pub path: PathBuf,
+    pub can_compare: bool,
     pub source_bytes: usize,
     pub bytes: usize,
 }
@@ -90,6 +105,10 @@ impl From<tenka_core::Error> for Failure {
 pub(crate) fn codec_error_label(error: &tenka_core::Error) -> u16 {
     use tenka_core::Error::*;
     match error {
+        Worker => 245,
+        Metadata => 244,
+        InvalidJpeg => 239,
+        MultiPicture => 240,
         Cancelled => 131,
         Format => 48,
         Animation => 49,
@@ -182,6 +201,7 @@ fn scan_inputs(paths: Vec<PathBuf>) -> ScannedInputs {
                     .and_then(|resolved| resolved.file_name().map(PathBuf::from))
             })
             .unwrap_or_default();
+        let root = Arc::new(fs::canonicalize(&path).unwrap_or_else(|_| path.clone()));
         let scan = scan_folder(&path);
         errors.extend(scan.errors.into_iter().map(|error| error.to_string()));
         files.extend(scan.files.into_iter().map(|file| {
@@ -191,6 +211,8 @@ fn scan_inputs(paths: Vec<PathBuf>) -> ScannedInputs {
                 .parent()
                 .expect("scanned file has a parent");
             InputFile {
+                key: root.join(subfolder).join(file.file_name().unwrap()),
+                root: Some(root.clone()),
                 relative_folder: root_name.join(subfolder),
                 path: file,
             }
@@ -236,7 +258,9 @@ pub fn pick_folder(context: &Context, directory: Option<PathBuf>) -> Receiver<Op
         if let Some(directory) = directory {
             dialog = dialog.set_directory(directory);
         }
-        dialog.pick_folder()
+        dialog
+            .pick_folder()
+            .map(|path| fs::canonicalize(&path).unwrap_or(path))
     })
 }
 
@@ -445,11 +469,15 @@ fn convert_one(
         return Ok(Break(()));
     }
     let bytes = input?;
-    let output = tenka_core::optimize_for_conversion(&bytes, options, mode, cancelled);
+    let output = tenka_core::prepare_image(bytes, options, mode, cancelled);
     if cancelled.load(Ordering::Relaxed) || matches!(output, Err(tenka_core::Error::Cancelled)) {
         return Ok(Break(()));
     }
-    let ((width, height), output) = output?;
+    let tenka_core::PreparedImage {
+        input: bytes,
+        dimensions: (width, height),
+        output,
+    } = output?;
     let output = match output {
         Some(output) => {
             let mirrored = folder
@@ -463,6 +491,8 @@ fn convert_one(
                     output.setting.format(),
                     &output.bytes,
                 )?,
+                can_compare: u64::from(width) * u64::from(height) <= tenka_core::MAX_PIXELS
+                    && output.bytes.len() as u64 <= MAX_INPUT_BYTES,
                 source_bytes: bytes.len(),
                 bytes: output.bytes.len(),
             })
@@ -604,5 +634,23 @@ mod tests {
         assert_eq!(fs::read(&second).unwrap(), b"two");
         let jxl = save_image(&second, None, OutputFormat::JpegXl, b"three").unwrap();
         assert_eq!(jxl.file_name().unwrap(), "image-2.jxl");
+    }
+
+    #[test]
+    fn an_existing_nested_output_is_not_used_as_a_folder_input() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("out");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("result.webp"), []).unwrap();
+        fs::write(d.path().join("source.png"), []).unwrap();
+        let scan = scan_inputs(vec![d.path().to_owned()]);
+        let images = scan
+            .files
+            .iter()
+            .filter(|input| !input.is_nested_output(&dest))
+            .collect::<Vec<_>>();
+        assert_eq!(images.len(), 1);
+        assert!(images[0].path.ends_with("source.png"));
+        assert!(!InputFile::from(dest.join("result.webp")).is_nested_output(&dest));
     }
 }

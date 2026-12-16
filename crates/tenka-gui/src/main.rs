@@ -25,7 +25,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, Sender, TryRecvError},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use eframe::egui::{
@@ -137,19 +137,31 @@ struct Batch {
     cancelled: Arc<AtomicBool>,
     queue_end: usize,
     estimate: Estimate,
+    started: Instant,
+    current: Option<Instant>,
+    eta: Option<(Instant, u64)>,
 }
 
 impl Batch {
-    fn estimate_seconds(&self, queue: &[QueueEntry]) -> Option<u64> {
+    fn estimate_seconds(&mut self, queue: &[QueueEntry]) -> Option<u64> {
         if self.cancelled.load(Ordering::Relaxed) {
             return None;
         }
-        self.estimate.seconds(
-            queue[..self.queue_end]
-                .iter()
-                .filter(|entry| matches!(entry.status, Status::Pending | Status::Running))
-                .map(|entry| entry.size.get().copied().unwrap_or_default()),
-        )
+        let now = Instant::now();
+        if self
+            .eta
+            .is_none_or(|(time, _)| now.duration_since(time) >= Duration::from_secs(1))
+        {
+            let seconds = self.estimate.seconds(
+                queue[..self.queue_end]
+                    .iter()
+                    .filter(|entry| matches!(entry.status, Status::Pending | Status::Running))
+                    .map(|entry| entry.size.get().copied().unwrap_or_default()),
+            )?;
+            self.eta = Some((now, seconds));
+        }
+        let elapsed = self.current.map_or(0, |t| t.elapsed().as_secs());
+        Some(self.eta?.1.saturating_sub(elapsed).max(1))
     }
 }
 
@@ -162,6 +174,9 @@ struct Tenka {
     image_info: image_info::ImageInfo,
     window_size: WindowSize,
     queue: Vec<QueueEntry>,
+    pending: usize,
+    errors: usize,
+    known: HashSet<PathBuf>,
     queue_jump: Option<usize>,
     scan_requests: Sender<Vec<PathBuf>>,
     scanned_inputs: Receiver<ScannedInputs>,
@@ -241,6 +256,9 @@ impl Tenka {
             theme,
             system_theme: theme::SystemTheme::new(&context.egui_ctx),
             queue: Vec::new(),
+            pending: 0,
+            errors: 0,
+            known: HashSet::new(),
             queue_jump: None,
             scan_requests,
             scanned_inputs,
@@ -389,10 +407,33 @@ impl Tenka {
     }
 
     fn pending_count(&self) -> usize {
-        self.queue
+        self.pending
+    }
+
+    fn reindex(&mut self) {
+        self.pending = self
+            .queue
             .iter()
-            .filter(|entry| matches!(entry.status, Status::Pending))
-            .count()
+            .filter(|e| matches!(e.status, Status::Pending))
+            .count();
+        self.errors = self
+            .queue
+            .iter()
+            .filter(|e| matches!(e.status, Status::Done(Err(_))))
+            .count();
+        self.known = self.queue.iter().map(|e| e.input.key.clone()).collect();
+    }
+
+    fn exclude_output(&mut self) {
+        if let Some(folder) = self.folder.as_deref() {
+            let before = self.queue.len();
+            self.queue.retain(|entry| {
+                !matches!(entry.status, Status::Pending) || !entry.input.is_nested_output(folder)
+            });
+            if before != self.queue.len() {
+                self.reindex();
+            }
+        }
     }
 
     fn footer(&mut self, ui: &mut Ui) {
@@ -415,9 +456,12 @@ impl Tenka {
                 });
                 self.show_add_menu(&add);
                 let pending = self.pending_count();
+                if busy {
+                    ui.ctx().request_repaint_after(Duration::from_secs(1));
+                }
                 let estimate = self
                     .worker
-                    .as_ref()
+                    .as_mut()
                     .and_then(|worker| worker.estimate_seconds(&self.queue));
                 if pending > 0 || estimate.is_some() {
                     let left =
@@ -458,7 +502,7 @@ impl Tenka {
                     Status::Done(Err(error)) => Some((index, entry.input.path.as_path(), error)),
                     _ => None,
                 });
-        let count = errors.clone().count();
+        let count = self.errors;
         if count == 0 {
             return;
         }
@@ -505,7 +549,7 @@ impl Tenka {
                     let text = errors
                         .iter()
                         .map(|(_, path, error)| {
-                            format!("{}\t{}", file_name(path), self.error_description(error))
+                            format!("{}\t{}", path_label(path), self.error_description(error))
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
@@ -559,6 +603,7 @@ impl Tenka {
     fn show_convert(&mut self, ui: &mut Ui) {
         let busy = self.worker.is_some();
         let pending = self.pending_count();
+        let retry = pending == 0 && self.errors > 0;
         let action_size = egui::vec2(140.0, 27.0);
         let (actions, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), action_size.y),
@@ -594,9 +639,15 @@ impl Tenka {
                     )
                 } else {
                     ui.add_enabled(
-                        pending > 0 && self.scans_pending == 0 && !picking,
-                        Button::new(RichText::new(self.label(22)).color(theme::ACCENT_TEXT))
-                            .fill(theme::CONVERT_ACCENT),
+                        (pending > 0 || retry)
+                            && self.scans_pending == 0
+                            && !picking
+                            && self.add_dialog.is_none(),
+                        Button::new(
+                            RichText::new(self.label(if retry { 241 } else { 22 }))
+                                .color(theme::ACCENT_TEXT),
+                        )
+                        .fill(theme::CONVERT_ACCENT),
                     )
                 }
             })
@@ -604,10 +655,20 @@ impl Tenka {
         {
             if let Some(worker) = &self.worker {
                 worker.cancelled.store(true, Ordering::Relaxed);
-            } else if self.folder.is_some() {
-                self.start_conversion(ui.ctx());
             } else {
-                self.start_output_folder_picker(ui.ctx(), true);
+                if retry {
+                    for entry in &mut self.queue {
+                        if matches!(entry.status, Status::Done(Err(_))) {
+                            entry.status = Status::Pending;
+                        }
+                    }
+                    self.reindex();
+                }
+                if self.folder.is_some() {
+                    self.start_conversion(ui.ctx());
+                } else {
+                    self.start_output_folder_picker(ui.ctx(), true);
+                }
             }
         }
         let busy = self.worker.is_some();
@@ -625,6 +686,7 @@ impl Tenka {
             .clicked()
         {
             self.queue.clear();
+            self.reindex();
             self.queue_jump = None;
             self.batch_summary = Summary::default();
             self.completed_summary = None;
@@ -811,6 +873,7 @@ impl Tenka {
                 Ok(Some(folder)) => {
                     self.folder_picker = None;
                     self.folder = Some(folder);
+                    self.exclude_output();
                     self.folder_failure = None;
                     if start_after_pick
                         && self.worker.is_none()
@@ -855,6 +918,10 @@ impl Tenka {
         let Some(folder) = self.folder.clone() else {
             return;
         };
+        self.exclude_output();
+        if self.pending == 0 {
+            return;
+        }
         self.folder_failure = None;
         let entries: Vec<_> = self
             .queue
@@ -867,6 +934,9 @@ impl Tenka {
         self.worker = Some(Batch {
             queue_end: self.queue.len(),
             estimate: Estimate::default(),
+            started: Instant::now(),
+            current: None,
+            eta: None,
             events: jobs::convert(
                 context,
                 entries,
@@ -1060,7 +1130,19 @@ impl Tenka {
                                 Rect::from_center_size(preview.center(), ROW_ACTION_SIZE);
                             if ui
                                 .put(compare_rect, |ui: &mut Ui| {
-                                    icons::compare(ui, self.label(122), conversion.is_some())
+                                    let enabled = conversion.is_some_and(|c| c.can_compare);
+                                    icons::compare(
+                                        ui,
+                                        self.label(if conversion.is_some() && !enabled {
+                                            242
+                                        } else {
+                                            122
+                                        }),
+                                        enabled,
+                                    )
+                                    .on_disabled_hover_text(
+                                        self.label(if conversion.is_some() { 242 } else { 122 }),
+                                    )
                                 })
                                 .clicked()
                                 && let Some(conversion) = conversion
@@ -1113,6 +1195,7 @@ impl Tenka {
         // The current batch addresses its entries by index. Only remove rows after it completes.
         if let Some(index) = remove {
             self.queue.remove(index);
+            self.reindex();
             self.finish_summary();
             ui.ctx().request_repaint();
         }
@@ -1226,16 +1309,15 @@ impl Tenka {
     }
 
     fn add_inputs(&mut self, files: impl IntoIterator<Item = InputFile>) {
-        let normalize =
-            |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let mut known: HashSet<_> = self
-            .queue
-            .iter()
-            .map(|entry| normalize(&entry.input.path))
-            .collect();
         let entries: Vec<_> = files
             .into_iter()
-            .filter(|input| known.insert(normalize(&input.path)))
+            .filter(|input| {
+                !self
+                    .folder
+                    .as_deref()
+                    .is_some_and(|folder| input.is_nested_output(folder))
+                    && self.known.insert(input.key.clone())
+            })
             .map(|input| QueueEntry {
                 input,
                 size: Arc::new(OnceLock::new()),
@@ -1249,6 +1331,7 @@ impl Tenka {
                 result: Arc::downgrade(&entry.size),
             })
             .collect();
+        self.pending += entries.len();
         self.queue.extend(entries);
         let _ = self.input_probes.send(probes);
     }
@@ -1266,12 +1349,19 @@ impl Tenka {
     fn poll_worker(&mut self) {
         while let Some(worker) = &mut self.worker {
             match worker.events.try_recv() {
-                Ok(Event::Started(index)) => self.queue[index].status = Status::Running,
+                Ok(Event::Started(index)) => {
+                    worker.current = Some(Instant::now());
+                    self.queue[index].status = Status::Running;
+                }
                 Ok(Event::Converted(index, result)) => {
                     let result = result.map(|completed| {
                         worker.estimate.record(completed.timing);
                         completed.output
                     });
+                    worker.eta = None;
+                    worker.current = None;
+                    self.pending = self.pending.saturating_sub(1);
+                    self.errors += usize::from(result.is_err());
                     self.batch_summary.record(&result);
                     self.queue[index].status = Status::Done(result);
                 }
@@ -1283,13 +1373,16 @@ impl Tenka {
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    self.batch_summary.elapsed += worker.started.elapsed();
                     let mut conversion = false;
                     for entry in &mut self.queue {
                         if matches!(entry.status, Status::Running) {
-                            entry.status = Status::Done(Err(Failure {
+                            let failed = Err(Failure {
                                 label: 61,
                                 detail: String::new(),
-                            }));
+                            });
+                            self.batch_summary.record(&failed);
+                            entry.status = Status::Done(failed);
                             conversion = true;
                         }
                     }
@@ -1300,6 +1393,8 @@ impl Tenka {
                         });
                     }
                     self.worker = None;
+                    self.reindex();
+                    self.finish_summary();
                 }
             }
         }
@@ -1906,6 +2001,7 @@ mod tests {
             size: Arc::new(OnceLock::new()),
             status: Status::Done(Ok(Some(Conversion {
                 path: PathBuf::from("source.jxl"),
+                can_compare: true,
                 source_bytes: 2048,
                 bytes: 1024,
             }))),
@@ -1961,6 +2057,7 @@ mod tests {
                 },
             })
             .collect();
+        app.reindex();
         let mut render = |events| {
             render_ui(
                 &ctx,
@@ -2005,10 +2102,12 @@ mod tests {
         );
         let output = || Conversion {
             path: PathBuf::from("/results/saved.jxl"),
+            can_compare: true,
             source_bytes: 2048,
             bytes: 1024,
         };
         app.queue[0].status = Status::Done(Ok(Some(output())));
+        app.reindex();
         let timing = estimate::Timing {
             bytes: 2048,
             pixels: 16,
@@ -2026,6 +2125,9 @@ mod tests {
                 cancelled: Arc::new(AtomicBool::new(cancelled)),
                 queue_end: app.queue.len(),
                 estimate: Estimate::default(),
+                started: Instant::now(),
+                current: None,
+                eta: None,
             });
             app.poll_worker();
         };
@@ -2097,9 +2199,9 @@ mod tests {
             "Time",
             "3",
             "1",
-            "2.0 KB",
-            "1.0 KB",
-            "1.0 KB (50%)",
+            "2.0 KiB",
+            "1.0 KiB",
+            "1.0 KiB (50%)",
             "1 min 5 s",
             "Skipped",
         ] {
@@ -2202,5 +2304,70 @@ mod tests {
         assert!(text_position(&modal, "Folder").is_none());
         render(click(cross));
         assert!(app.completed_summary.is_none());
+    }
+
+    #[test]
+    fn failed_worker_updates_totals_and_retry_is_available_in_both_languages() {
+        for (locale, label, theme, scale) in [
+            ("ru", "Повторить", egui::ThemePreference::Dark, 1.5),
+            ("en", "Retry failed", egui::ThemePreference::Light, 1.0),
+        ] {
+            let ctx = Context::default();
+            let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+            app.catalog = Catalog::new(locale);
+            ctx.set_theme(theme);
+            ctx.set_pixels_per_point(scale);
+            app.add_inputs([InputFile::from(PathBuf::from("failed.jpg"))]);
+            let (send, events) = std::sync::mpsc::channel();
+            send.send(Event::Started(0)).unwrap();
+            drop(send);
+            app.worker = Some(Batch {
+                events,
+                queue_end: 1,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                estimate: Estimate::default(),
+                started: Instant::now() - Duration::from_secs(2),
+                current: None,
+                eta: None,
+            });
+            app.poll_worker();
+            let summary = app.completed_summary.take().unwrap();
+            assert!(summary.elapsed >= Duration::from_secs(2));
+            assert_eq!(summary.errors, 1);
+            assert_eq!(app.pending_count(), 0);
+            let mut render = |events| {
+                render_ui(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, MAIN_WINDOW_SIZE)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.show_convert(ui),
+                )
+            };
+            render(Vec::new());
+            let frame = render(Vec::new());
+            assert!(text_position(&frame, label).is_some());
+        }
+    }
+
+    #[test]
+    fn estimate_counts_the_running_file_and_subtracts_elapsed_time() {
+        let ctx = Context::default();
+        let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx));
+        app.add_inputs([InputFile::from(PathBuf::from("large.jpg"))]);
+        app.queue[0].status = Status::Running;
+        let mut batch = Batch {
+            events: std::sync::mpsc::channel().1,
+            queue_end: 1,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            estimate: Estimate::default(),
+            started: Instant::now(),
+            current: Some(Instant::now() - Duration::from_secs(3)),
+            eta: Some((Instant::now(), 10)),
+        };
+        assert_eq!(app.pending_count(), 1);
+        assert!(batch.estimate_seconds(&app.queue).unwrap() <= 7);
     }
 }

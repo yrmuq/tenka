@@ -57,9 +57,8 @@ impl Catalog {
             return format!("{bytes} {}", self.text(117));
         }
         let kib = bytes as f64 / 1024.0;
-        // Display thousands of the previous KiB counter in the compact table.
-        let (value, unit) = if (kib * 10.0).round() >= 10_000.0 {
-            (kib / 1000.0, 119)
+        let (value, unit) = if (kib * 10.0).round() >= 10_240.0 {
+            (kib / 1024.0, 119)
         } else {
             (kib, 118)
         };
@@ -208,11 +207,11 @@ mod tests {
     fn file_sizes_use_the_catalog_units_and_decimal_separator() {
         let ru = Catalog::new("ru");
         let en = Catalog::new("en");
-        assert_eq!(ru.file_size(18_907_265), "18,5 МБ");
-        assert_eq!(ru.file_size(1_462_628), "1,4 МБ");
-        assert_eq!(en.file_size(1_462_628), "1.4 MB");
-        assert_eq!(en.file_size(1_023_950), "1.0 MB");
-        assert_eq!(en.file_size(1_536), "1.5 KB");
+        assert_eq!(ru.file_size(18_907_265), "18,0 МиБ");
+        assert_eq!(ru.file_size(1_462_628), "1,4 МиБ");
+        assert_eq!(en.file_size(1_462_628), "1.4 MiB");
+        assert_eq!(en.file_size(1_023_950), "1000.0 KiB");
+        assert_eq!(en.file_size(1_536), "1.5 KiB");
         assert_eq!(en.file_size(512), "512 B");
     }
 

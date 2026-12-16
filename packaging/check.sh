@@ -8,6 +8,6 @@ fi
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-find packaging -name '*.sh' -exec sh -n {} +
+find packaging -name '*.sh' -exec sh -c 'for script do sh -n "$script" || exit 1; done' sh {} +
 PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile packaging/collect-notices.py
 desktop-file-validate packaging/io.github.yrmuq.tenka.desktop

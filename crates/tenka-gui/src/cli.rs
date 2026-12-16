@@ -166,6 +166,7 @@ impl Command {
         }
         Ok(FolderReport {
             total: 1,
+            scan_complete: true,
             scan_errors: Vec::new(),
             images,
             elapsed: started.elapsed(),
@@ -215,12 +216,13 @@ fn run_conversion(command: Command) -> (i32, Value) {
             progress_error = write_json(&mut stderr, &progress_json(event)).err();
         }
     });
-    if let Some(error) = progress_error {
-        let _ = writeln!(
-            io::stderr(),
-            "[E237] Could not write JSON progress: {error}"
-        );
-    }
+    let progress_error = progress_error.map(|error| {
+        problem(
+            237,
+            "write_progress",
+            format!("Could not write JSON progress: {error}"),
+        )
+    });
     let report = match report {
         Ok(report) => report,
         Err(error) => return (1, fatal(error)),
@@ -233,7 +235,7 @@ fn run_conversion(command: Command) -> (i32, Value) {
     let mut output_bytes = 0;
     let mut files = Vec::with_capacity(report.images.len());
     for image in report.images {
-        let source = image.source.to_string_lossy();
+        let source = &image.source;
         match image.result {
             Ok(FileConversion {
                 output: Some(output),
@@ -253,6 +255,7 @@ fn run_conversion(command: Command) -> (i32, Value) {
                             RemoveError::SyncDirectory(_) => (231, "sync_output_directory"),
                             RemoveError::CheckSource(_) => (232, "check_source_before_deletion"),
                             RemoveError::ChangedSource => (233, "source_changed"),
+                            RemoveError::Restore(_) => (238, "restore_source"),
                             RemoveError::Delete(_) => (234, "delete_source"),
                         };
                         (
@@ -262,8 +265,8 @@ fn run_conversion(command: Command) -> (i32, Value) {
                     }
                 };
                 files.push(json!({
-                    "source": source, "status": "converted",
-                    "output": output.path.to_string_lossy(),
+                    "source": source.to_string_lossy(), "source_hex": path_hex(source), "status": "converted",
+                    "output": output.path.to_string_lossy(), "output_hex": path_hex(&output.path),
                     "source_bytes": input_bytes, "output_bytes": output.bytes,
                     "source_dimensions": source_dimensions, "output_dimensions": output.dimensions,
                     "quality": output.quality, "source_status": source_status,
@@ -273,14 +276,14 @@ fn run_conversion(command: Command) -> (i32, Value) {
             Ok(image) => {
                 skipped += 1;
                 files.push(json!({
-                    "source": source, "status": "skipped", "source_bytes": image.source_bytes,
+                    "source": source.to_string_lossy(), "source_hex": path_hex(source), "status": "skipped", "source_bytes": image.source_bytes,
                     "source_dimensions": image.source_dimensions, "source_status": "kept",
                 }));
             }
             Err(error) => {
                 failed += 1;
                 files.push(json!({
-                    "source": source, "status": "failed", "error": file_error(&error),
+                    "source": source.to_string_lossy(), "source_hex": path_hex(source), "status": "failed", "error": file_error(&error),
                 }));
             }
         }
@@ -290,14 +293,14 @@ fn run_conversion(command: Command) -> (i32, Value) {
         .into_iter()
         .map(|error| {
             json!({
-                "path": error.path.to_string_lossy(),
+                "path": error.path.to_string_lossy(), "path_hex": path_hex(&error.path),
                 "error": problem(235, "read_folder_entry", format!("Could not read the source folder entry: {}", error.error)),
             })
         })
         .collect();
     let (code, status) = if report.cancelled {
         (130, "cancelled")
-    } else if failed + deletion_failed + scan_errors.len() > 0 {
+    } else if progress_error.is_some() || failed + deletion_failed + scan_errors.len() > 0 {
         (1, "failed")
     } else {
         (0, "completed")
@@ -306,18 +309,36 @@ fn run_conversion(command: Command) -> (i32, Value) {
         code,
         json!({
             "status": status,
-            "source": command.source.to_string_lossy(), "destination": command.output.to_string_lossy(),
+            "source": command.source.to_string_lossy(), "source_hex": path_hex(&command.source),
+            "destination": command.output.to_string_lossy(), "destination_hex": path_hex(&command.output),
             "elapsed_ms": report.elapsed.as_millis() as u64,
-            "total": report.total, "converted": converted, "skipped": skipped, "failed": failed,
-            "deletion_failed": deletion_failed, "remaining": report.total - files.len(),
+            "total": report.scan_complete.then_some(report.total), "scan_complete": report.scan_complete,
+            "discovered": report.total, "progress_error": progress_error,
+            "converted": converted, "skipped": skipped, "failed": failed,
+            "deletion_failed": deletion_failed, "remaining": report.scan_complete.then(|| report.total - files.len()),
             "source_bytes": source_bytes, "output_bytes": output_bytes,
             "files": files, "scan_errors": scan_errors,
         }),
     )
 }
 
+fn path_hex(path: &std::path::Path) -> Option<String> {
+    use std::fmt::Write as _;
+    if path.to_str().is_some() {
+        return None;
+    }
+    let mut encoded = String::new();
+    for byte in path.as_os_str().as_encoded_bytes() {
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    Some(encoded)
+}
+
 fn progress_json(event: FolderProgress<'_>) -> Value {
     match event {
+        FolderProgress::ScanInterrupted { discovered } => {
+            json!({"event":"scan_interrupted","discovered":discovered})
+        }
         FolderProgress::Scanning => json!({"event": "scanning"}),
         FolderProgress::Scanned { total } => json!({"event": "scanned", "total": total}),
         FolderProgress::Converting {
@@ -325,7 +346,7 @@ fn progress_json(event: FolderProgress<'_>) -> Value {
             completed,
             total,
         } => json!({
-            "event": "converting", "source": source.to_string_lossy(),
+            "event": "converting", "source": source.to_string_lossy(), "source_hex": path_hex(source),
             "completed": completed, "total": total,
         }),
         FolderProgress::FinishedFile {
@@ -339,7 +360,7 @@ fn progress_json(event: FolderProgress<'_>) -> Value {
                 Err(_) => "failed",
             };
             json!({
-                "event": "finished_file", "source": image.source.to_string_lossy(),
+                "event": "finished_file", "source": image.source.to_string_lossy(), "source_hex": path_hex(&image.source),
                 "status": status, "completed": completed, "total": total,
             })
         }
@@ -392,4 +413,24 @@ fn write_json(writer: &mut impl Write, value: &Value) -> io::Result<()> {
     serde_json::to_writer(&mut *writer, value)?;
     writer.write_all(b"\n")?;
     writer.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn interrupted_scan_does_not_claim_to_have_counted_every_file() {
+        assert_eq!(
+            progress_json(FolderProgress::ScanInterrupted { discovered: 42 }),
+            json!({"event":"scan_interrupted","discovered":42})
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn distinct_unprintable_paths_remain_distinguishable() {
+        use std::os::unix::ffi::OsStrExt;
+        let paths = [0xfe, 0xff].map(|b| PathBuf::from(std::ffi::OsStr::from_bytes(&[b])));
+        assert_eq!(paths[0].to_string_lossy(), paths[1].to_string_lossy());
+        assert_ne!(path_hex(&paths[0]), path_hex(&paths[1]));
+    }
 }
