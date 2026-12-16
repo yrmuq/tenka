@@ -22,6 +22,11 @@ flatpak update --user --noninteractive \
     "org.freedesktop.Platform//$runtime" "org.freedesktop.Sdk//$runtime" \
     "org.freedesktop.Sdk.Extension.rust-stable//$runtime"
 
+version=$(cat VERSION)
+metadata=".github/flatpak/$id.metainfo.xml"
+if ! grep -Fq "<release version=\"$version\"" "$metadata"; then
+    sed -i "/<releases>/a\    <release version=\"$version\" date=\"$(date -u +%F)\"/>" "$metadata"
+fi
 mkdir -p .cargo dist
 cargo vendor --locked --versioned-dirs vendor > .cargo/config.toml
 state="$RUNNER_TEMP/tenka-flatpak"

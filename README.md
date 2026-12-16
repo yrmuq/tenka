@@ -22,7 +22,7 @@ Tenka is a Linux desktop image converter for JPEG XL and WebP. It uses an egui i
 
 ## Features
 
-- Batch conversion of still 8-bit JPEG, PNG, and WebP images up to 36 megapixels. JPEG-to-JPEG XL conversion supports up to 80 megapixels.
+- Batch conversion of still 8-bit JPEG, PNG, and WebP images up to 36 megapixels. JPEG-to-JPEG XL conversion supports up to 80 megapixels. Each side is limited to 16,383 pixels and each input to 128 MiB. Multi-picture JPEG (MPO/MPF) and incomplete JPEG streams are rejected.
 - Best, Balance, and Cheap compression modes. Conversion preserves image dimensions.
 - Folder imports preserve the folder name and relative directory structure in the output directory.
 - Full-resolution comparison with linked zoom and pan for JPEG, PNG, WebP, and JPEG XL images up to 36 megapixels.
@@ -41,8 +41,9 @@ Tenka is a Linux desktop image converter for JPEG XL and WebP. It uses an egui i
 | Mode selector in the header | **Best** prioritizes similarity. **Balance** weighs similarity and proportional size savings. **Cheap** picks the smallest result that passes the perceptual and local detail checks. |
 | Select **Output** | Choose the folder for converted images. |
 | Select **Convert** | Start conversion. If **Output** is empty, the folder chooser opens in the directory of the first file still in the queue. Conversion starts after you choose a folder. Existing files are kept. |
-| Select **Cancel** during conversion | Stop the batch. Select **Convert** to continue with the pending files. |
+| Select **Cancel** during conversion | Stop the batch. Select **Convert** to continue with the pending files. Cancellation returns control while any remaining native codec work finishes without writing files. |
 | Finish a conversion queue | See file counts, size savings, and time spent converting. Open the error panel or the common destination folder when available. |
+| Select **Retry failed** when the queue has finished | Retry only failed files after correcting the cause. |
 | Select **Clear** | Remove all entries from the conversion queue and reset the output folder. |
 | Select the red **!** in the footer | View conversion errors. Select an error to jump to its queue row, or select the share icon to copy all errors. |
 | Select the red cross on a row | Remove that entry from the conversion queue. |
@@ -51,7 +52,7 @@ Tenka is a Linux desktop image converter for JPEG XL and WebP. It uses an egui i
 | Select a folder icon in **File** or **Output** | Open the containing folder with the original or converted file selected. The **Output** size context menu also reveals the converted file. |
 | Select the information icon in **File** or **Output** | View the preview and file properties. Expand **EXIF data** to inspect the tags. |
 | Double-click an image preview in its details | Open the file in the default image viewer. |
-| Select **Tools → Compare** | Drop files into the comparison window or select **+**. Press **Mode** to switch between a shared split view and separate side-by-side images. Scroll to zoom at the pointer and drag with the left mouse button to pan together. |
+| Select **Tools → Compare** | Drop files into the comparison window or select **+**. Press **Mode** to switch between a shared split view and separate side-by-side images. The window limits loaded textures to 512 MiB. Use **Clear** to release them. Scroll to zoom at the pointer and drag with the left mouse button to pan together. |
 | Select the globe | Cycle through System, English, and Russian. |
 | Select the T-shirt | Cycle through system appearance, light, and dark. The shirt shows an **A** in system mode. |
 | Select the information icon in the header | Open About to see the installed version, project links, and components. **Check for updates** checks for a newer stable release on GitHub. |
@@ -59,6 +60,8 @@ Tenka is a Linux desktop image converter for JPEG XL and WebP. It uses an egui i
 On Wayland, use **+** to import images and folders.
 
 Tenka looks for results smaller than the source and caps the output at the format's lossless size. If no smaller JPEG XL passes the selected mode's quality checks, Tenka saves the smallest acceptable candidate and flags any size increase. WebP conversion skips files without a smaller result. Above 36 megapixels, Best uses reversible JPEG-to-JPEG XL transcoding. Balance and Cheap also test lossy candidates.
+
+EXIF and XMP travel with converted images, including location data when present. Pixel conversions apply EXIF orientation once and normalize the orientation tag. Separate IPTC data requires reversible JPEG storage. If it cannot be preserved, conversion stops for that file. Color profiles and PNG gamma are applied during pixel conversion to sRGB.
 
 The footer estimates the time remaining from the latest ten completed files, using input bytes and pixel counts when available.
 
@@ -102,9 +105,11 @@ Open `Tenka.flatpakref` from [GitHub Releases](https://github.com/yrmuq/tenka/re
 ./Tenka-x86_64.AppImage convert ./Photos --output ./Converted --format jxl --mode balance > report.json 2> progress.jsonl
 ```
 
-Pass a file or a folder. A folder is scanned recursively for JPEG, PNG, and WebP. Its relative paths are preserved, so `Photos/2024/image.png` becomes `Converted/2024/image.jxl`. The defaults are `--format jxl --mode best`. Use `--delete-source` to delete each original after its output is saved.
+Pass a file or a folder. A folder is scanned recursively for JPEG, PNG, and WebP. Its relative paths are preserved, so `Photos/2024/image.png` becomes `Converted/2024/image.jxl`. The defaults are `--format jxl --mode best`. Use `--delete-source` to delete each original after its output is saved and its contents have been rechecked. Skipped and failed conversions keep the source. Keep a backup for archival use. Output formats do not preserve arbitrary application-specific chunks or all source properties.
 
 Standard output contains one JSON report with counts, input and output sizes for saved images, and each file's result or error. Standard error carries newline-delimited JSON progress events. Exit codes are `0` for completion, `1` when any operation failed, `2` for invalid arguments, and `130` for cancellation. Ctrl+C returns the results already recorded. See the [error registry](docs/errors.md) for diagnostic IDs.
+
+If the scan is interrupted, `scan_complete` is false, `discovered` is the partial count, and `total` and `remaining` are null. Paths containing non-UTF-8 bytes include a companion `*_hex` field with their original bytes. A failed progress write sets `progress_error` and makes the command fail. File sizes in the JSON report are bytes. The GUI uses KiB and MiB.
 
 Rust integrations can call [`tenka_core::files::convert_folder`](crates/tenka-core/src/files/folders.rs) with a progress callback or [`convert_file`](crates/tenka-core/src/files.rs) for a single image.
 

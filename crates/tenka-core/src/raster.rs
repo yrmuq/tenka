@@ -1,8 +1,7 @@
 use std::{borrow::Cow, io::Cursor};
 
 use image::{
-    DynamicImage, GenericImageView, ImageDecoder, ImageFormat, Limits, Rgba, Rgba32FImage,
-    RgbaImage,
+    DynamicImage, GenericImageView, ImageDecoder, ImageFormat, Limits, Rgba, RgbaImage,
     codecs::{jpeg::JpegDecoder, png::PngDecoder, webp::WebPDecoder},
     imageops::{FilterType, crop_imm, resize},
     metadata::Orientation,
@@ -15,13 +14,15 @@ use crate::{Error, MAX_JPEG_XL_PIXELS, MAX_PIXELS, MAX_SIDE, Result};
 pub fn decode(bytes: &[u8]) -> Result<RgbaImage> {
     let reader = Cursor::new(bytes);
     match image::guess_format(bytes) {
-        Ok(ImageFormat::Jpeg) => decode_still(JpegDecoder::new(reader)?),
+        Ok(ImageFormat::Jpeg) => decode_jpeg(bytes, MAX_PIXELS),
         Ok(ImageFormat::Png) => {
             let decoder = PngDecoder::with_limits(reader, limits(MAX_PIXELS))?;
             if decoder.is_apng()? {
                 return Err(Error::Animation);
             }
-            decode_still(decoder)
+            // png 0.18 stores gAMA in gama_chunk, while image's gamma_value reads source_gamma.
+            let gamma = png_gamma(bytes)?;
+            decode_with_limit(decoder, MAX_PIXELS, gamma)
         }
         Ok(ImageFormat::WebP) => {
             let decoder = WebPDecoder::new(reader)?;
@@ -34,8 +35,22 @@ pub fn decode(bytes: &[u8]) -> Result<RgbaImage> {
     }
 }
 
+fn png_gamma(bytes: &[u8]) -> Result<Option<f64>> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    let reader = decoder.read_info().map_err(|_| Error::Color)?;
+    let info = reader.info();
+    Ok(if info.srgb.is_some() {
+        None
+    } else {
+        info.gama_chunk
+            .map(|g| f64::from(g.into_scaled()) / 100000.0)
+    })
+}
+
 pub fn decode_large_jpeg(bytes: &[u8]) -> Result<RgbaImage> {
-    decode_with_limit(JpegDecoder::new(Cursor::new(bytes))?, MAX_JPEG_XL_PIXELS)
+    decode_jpeg(bytes, MAX_JPEG_XL_PIXELS)
 }
 
 fn limits(max_pixels: u64) -> Limits {
@@ -47,10 +62,14 @@ fn limits(max_pixels: u64) -> Limits {
 }
 
 fn decode_still(decoder: impl ImageDecoder) -> Result<RgbaImage> {
-    decode_with_limit(decoder, MAX_PIXELS)
+    decode_with_limit(decoder, MAX_PIXELS, None)
 }
 
-fn decode_with_limit(mut decoder: impl ImageDecoder, max_pixels: u64) -> Result<RgbaImage> {
+fn decode_with_limit(
+    mut decoder: impl ImageDecoder,
+    max_pixels: u64,
+    gamma: Option<f64>,
+) -> Result<RgbaImage> {
     decoder.set_limits(limits(max_pixels))?;
     let (width, height) = decoder.dimensions();
     check_dimension_limits(width, height, max_pixels)?;
@@ -64,7 +83,29 @@ fn decode_with_limit(mut decoder: impl ImageDecoder, max_pixels: u64) -> Result<
     decoded.apply_orientation(orientation);
     match profile {
         Some(icc) => to_srgb(decoded, &icc),
-        None => Ok(decoded.into_rgba8()),
+        None => {
+            let mut image = decoded.into_rgba8();
+            if let Some(gamma) = gamma {
+                if gamma <= 0.0 {
+                    return Err(Error::Color);
+                }
+                let table: [u8; 256] = std::array::from_fn(|i| {
+                    let v = (i as f64 / 255.0).powf(1.0 / gamma);
+                    let value = if v <= 0.0031308 {
+                        12.92 * v
+                    } else {
+                        1.055 * v.powf(1.0 / 2.4) - 0.055
+                    };
+                    (value * 255.0).round() as u8
+                });
+                for pixel in image.pixels_mut() {
+                    for channel in &mut pixel.0[..3] {
+                        *channel = table[usize::from(*channel)];
+                    }
+                }
+            }
+            Ok(image)
+        }
     }
 }
 
@@ -82,7 +123,89 @@ pub fn check_dimension_limits(width: u32, height: u32, max_pixels: u64) -> Resul
     Ok(())
 }
 
+// Skip length-delimited metadata (including embedded thumbnails) before examining scan markers.
+fn validate_jpeg(bytes: &[u8]) -> Result<()> {
+    let mut index = 2;
+    let mut scan = false;
+    while index < bytes.len() {
+        if scan {
+            index += bytes[index..]
+                .iter()
+                .position(|&b| b == 0xff)
+                .ok_or(Error::InvalidJpeg)?;
+        }
+        if bytes.get(index) != Some(&0xff) {
+            return Err(Error::InvalidJpeg);
+        }
+        while bytes.get(index) == Some(&0xff) {
+            index += 1;
+        }
+        let marker = *bytes.get(index).ok_or(Error::InvalidJpeg)?;
+        index += 1;
+        match marker {
+            0 | 0xd0..=0xd7 if scan => continue,
+            0xd9 if scan => {
+                if bytes[index..].windows(2).any(|p| p == [0xff, 0xd8]) {
+                    return Err(Error::MultiPicture);
+                }
+                if bytes[index..].iter().any(|&v| !matches!(v, 0 | 0xff)) {
+                    return Err(Error::InvalidJpeg);
+                }
+                return Ok(());
+            }
+            0xd8 => return Err(Error::MultiPicture),
+            0 | 0xd9 => return Err(Error::InvalidJpeg),
+            _ => {}
+        }
+        let length = u16::from_be_bytes(
+            bytes
+                .get(index..index + 2)
+                .ok_or(Error::InvalidJpeg)?
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        if length < 2 || index + length > bytes.len() {
+            return Err(Error::InvalidJpeg);
+        }
+        if marker == 0xe2 && bytes[index + 2..index + length].starts_with(b"MPF\0") {
+            return Err(Error::MultiPicture);
+        }
+        scan = marker == 0xda;
+        index += length;
+    }
+    Err(Error::InvalidJpeg)
+}
+
+fn decode_jpeg(bytes: &[u8], max_pixels: u64) -> Result<RgbaImage> {
+    use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+    validate_jpeg(bytes)?;
+    let options = DecoderOptions::default()
+        .set_strict_mode(true)
+        .set_max_width(usize::MAX)
+        .set_max_height(usize::MAX)
+        .jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder.decode_headers().map_err(|_| Error::InvalidJpeg)?;
+    let (w, h) = decoder.dimensions().ok_or(Error::InvalidJpeg)?;
+    check_dimension_limits(w as u32, h as u32, max_pixels)?;
+    let orientation = decoder
+        .exif()
+        .and_then(|exif| Orientation::from_exif_chunk(exif))
+        .unwrap_or(Orientation::NoTransforms);
+    let profile = decoder.icc_profile();
+    let pixels = decoder.decode().map_err(|_| Error::InvalidJpeg)?;
+    let mut decoded = DynamicImage::ImageRgb8(
+        image::RgbImage::from_raw(w as u32, h as u32, pixels).ok_or(Error::InvalidJpeg)?,
+    );
+    decoded.apply_orientation(orientation);
+    match profile {
+        Some(icc) => to_srgb(decoded, &icc),
+        None => Ok(decoded.into_rgba8()),
+    }
+}
+
 pub fn reversible_jpeg_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+    validate_jpeg(bytes)?;
     let mut decoder = JpegDecoder::new(Cursor::new(bytes))?;
     let (width, height) = decoder.dimensions();
     // Bound the coefficient buffers allocated by libjxl before invoking the encoder.
@@ -138,7 +261,7 @@ fn resize_to(image: &RgbaImage, (width, height): (u32, u32)) -> Cow<'_, RgbaImag
     }
 
     let linear = linear_table();
-    let resized = if check_dimensions(image.width(), image.height()).is_err() {
+    let resized = {
         // Keep the same filter without allocating a full-resolution float buffer.
         resize(
             &LinearRgba { image, linear },
@@ -146,11 +269,6 @@ fn resize_to(image: &RgbaImage, (width, height): (u32, u32)) -> Cow<'_, RgbaImag
             height,
             FilterType::Lanczos3,
         )
-    } else {
-        let premultiplied = Rgba32FImage::from_fn(image.width(), image.height(), |x, y| {
-            Rgba(to_linear(*image.get_pixel(x, y), &linear))
-        });
-        resize(&premultiplied, width, height, FilterType::Lanczos3)
     };
     Cow::Owned(RgbaImage::from_fn(width, height, |x, y| {
         from_linear(resized.get_pixel(x, y).0)
@@ -229,7 +347,7 @@ impl Similarity {
     fn sample(source: &RgbaImage, candidate: &RgbaImage) -> Result<Self> {
         Ok(Self {
             score: score(source, candidate)?,
-            max_block_error: block_error(source, candidate),
+            max_block_error: block_error(source, candidate, None)?,
         })
     }
 
@@ -253,6 +371,15 @@ impl<'a> QualityReference<'a> {
     }
 
     pub fn compare(&self, candidate: &RgbaImage) -> Result<Option<Similarity>> {
+        self.compare_checked(candidate, None)
+    }
+
+    pub fn compare_checked(
+        &self,
+        candidate: &RgbaImage,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<Similarity>> {
+        crate::check_cancelled(cancelled)?;
         if self.original == candidate {
             return Ok(Some(Similarity {
                 score: 100.0,
@@ -267,6 +394,7 @@ impl<'a> QualityReference<'a> {
         let mut lowest = None;
         if self.overview.width().min(self.overview.height()) >= 8 {
             let candidate_overview = resize_to(candidate, self.overview.dimensions());
+            crate::check_cancelled(cancelled)?;
             lowest = Some(Similarity::sample(&self.overview, &candidate_overview)?);
         }
 
@@ -274,6 +402,7 @@ impl<'a> QualityReference<'a> {
             // Native-scale samples catch detail lost when both overviews are downscaled.
             let sample_size = (width.min(192), height.min(192));
             for (x, y) in [(1, 1), (3, 1), (2, 2), (1, 3), (3, 3)] {
+                crate::check_cancelled(cancelled)?;
                 let left = (width - sample_size.0) * x / 4;
                 let top = (height - sample_size.1) * y / 4;
                 let source =
@@ -285,6 +414,15 @@ impl<'a> QualityReference<'a> {
                     None => lowest = Some(sample),
                 }
             }
+        }
+        if width.max(height) > 1024
+            && self.original.dimensions() == candidate.dimensions()
+            && let Some(value) = &mut lowest
+        {
+            value.max_block_error =
+                value
+                    .max_block_error
+                    .max(block_error(self.original, candidate, cancelled)?);
         }
         Ok(lowest)
     }
@@ -327,12 +465,17 @@ fn projected_crop(
     })
 }
 
-fn block_error(source: &RgbaImage, candidate: &RgbaImage) -> f64 {
+fn block_error(
+    source: &RgbaImage,
+    candidate: &RgbaImage,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<f64> {
     // Local differences expose fine contrast that a structure score can miss.
-    const BLOCK: u32 = 32;
+    const BLOCK: u32 = 8;
     let (width, height) = source.dimensions();
     let mut worst: f64 = 0.0;
     for top in (0..height).step_by(BLOCK as usize) {
+        crate::check_cancelled(cancelled)?;
         for left in (0..width).step_by(BLOCK as usize) {
             let right = (left + BLOCK).min(width);
             let bottom = (top + BLOCK).min(height);
@@ -358,7 +501,7 @@ fn block_error(source: &RgbaImage, candidate: &RgbaImage) -> f64 {
             worst = worst.max(f64::from(error) / (255.0 * f64::from(count)));
         }
     }
-    worst
+    Ok(worst)
 }
 
 fn score(source: &RgbaImage, output: &RgbaImage) -> Result<f64> {
@@ -402,9 +545,39 @@ mod tests {
             image: &image,
             linear: linear_table(),
         };
-        let buffer = Rgba32FImage::from_fn(24, 32, |x, y| view.get_pixel(x, y));
+        let buffer = image::Rgba32FImage::from_fn(24, 32, |x, y| view.get_pixel(x, y));
         let lazy = resize(&view, 9, 12, FilterType::Lanczos3);
         let eager = resize(&buffer, 9, 12, FilterType::Lanczos3);
         assert_eq!(lazy, eager);
+    }
+
+    #[test]
+    fn png_gamma_is_applied_without_changing_alpha() {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_source_gamma(png::ScaledFloat::from_scaled(100000));
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[128, 0, 255, 42])
+            .unwrap();
+        assert_eq!(decode(&bytes).unwrap().get_pixel(0, 0).0, [188, 0, 255, 42]);
+    }
+
+    #[test]
+    fn corner_damage_is_measured_at_native_resolution() {
+        let original = RgbaImage::from_pixel(1200, 64, Rgba([128, 128, 128, 255]));
+        let mut changed = original.clone();
+        for x in 0..8 {
+            for y in 0..8 {
+                changed.put_pixel(x, y, Rgba([244, 0, 0, 255]));
+            }
+        }
+        let value = QualityReference::new(&original)
+            .compare(&changed)
+            .unwrap()
+            .unwrap();
+        assert!(value.max_block_error >= 128.0);
     }
 }

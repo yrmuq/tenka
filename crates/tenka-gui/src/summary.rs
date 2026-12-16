@@ -25,7 +25,12 @@ impl Summary {
                     .and_then(|path| path.parent().map(Path::to_path_buf));
                 if self.converted == 0 {
                     self.output_folder = folder;
-                } else if folder != self.output_folder {
+                } else if let (Some(common), Some(next)) = (&mut self.output_folder, folder) {
+                    while !next.starts_with(&common) && common.pop() {}
+                    if common.parent().is_none() {
+                        self.output_folder = None;
+                    }
+                } else {
                     self.output_folder = None;
                 }
                 self.converted += 1;
@@ -43,5 +48,23 @@ impl Summary {
 
     pub fn folder(&self) -> Option<&Path> {
         self.output_folder.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn common_destination_survives_mirrored_subfolders() {
+        let mut summary = Summary::default();
+        for name in ["/output/one/a.jxl", "/output/two/b.jxl"] {
+            summary.record(&Ok(Some(Conversion {
+                path: name.into(),
+                source_bytes: 5,
+                bytes: 4,
+                can_compare: true,
+            })));
+        }
+        assert_eq!(summary.folder(), Some(Path::new("/output")));
     }
 }

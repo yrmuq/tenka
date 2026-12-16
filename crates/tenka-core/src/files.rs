@@ -20,7 +20,7 @@ use thiserror::Error;
 
 use crate::{
     MAX_INPUT_BYTES, OptimizationMode, Options, OutputFormat, Setting, check_cancelled,
-    optimize_for_conversion,
+    prepare_image,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -92,6 +92,8 @@ pub enum RemoveError {
     CheckSource(#[source] io::Error),
     #[error("The source changed or is a symbolic link")]
     ChangedSource,
+    #[error("Could not restore the changed source. It is preserved at {0}")]
+    Restore(PathBuf),
     #[error("Could not delete the source")]
     Delete(#[source] io::Error),
 }
@@ -153,7 +155,11 @@ fn convert_file_to(
     let delete = source_policy == SourcePolicy::DeleteAfterSave;
     let original = delete.then_some(metadata);
     let input = read_bounded(&file).map_err(FileError::Read)?;
-    let (source_dimensions, output) = optimize_for_conversion(&input, options, mode, cancelled)?;
+    let crate::PreparedImage {
+        input,
+        dimensions: source_dimensions,
+        output,
+    } = prepare_image(input, options, mode, cancelled)?;
     check_cancelled(Some(cancelled))?;
     let output = if let Some(output) = output {
         let destination = prepare_destination()?;
@@ -167,10 +173,12 @@ fn convert_file_to(
         let source_status = match original {
             None => SourceStatus::Kept,
             Some(_) if cancelled.load(Ordering::Relaxed) => SourceStatus::KeptAfterCancellation,
-            Some(original) => match remove_source(source, &original, &destination, cancelled) {
-                Ok(status) => status,
-                Err(error) => SourceStatus::DeletionFailed(error),
-            },
+            Some(original) => {
+                match remove_source(source, &original, &destination, cancelled, &input) {
+                    Ok(status) => status,
+                    Err(error) => SourceStatus::DeletionFailed(error),
+                }
+            }
         };
         Some(SavedImage {
             path,
@@ -241,6 +249,17 @@ fn save_bytes(
         }
         name.push(".");
         name.push(format.extension());
+        #[cfg(unix)]
+        if name.len() > 255 {
+            use std::os::unix::ffi::{OsStrExt, OsStringExt};
+            let mut end = 255 - (name.len() - stem.len());
+            if let Some(text) = stem.to_str() {
+                end = text.floor_char_boundary(end);
+            }
+            let mut short = stem.as_bytes()[..end].to_vec();
+            short.extend_from_slice(&name.as_bytes()[stem.len()..]);
+            name = OsString::from_vec(short);
+        }
         let path = folder.join(name);
         match temp.persist_noclobber(&path) {
             Ok(_) => return Ok(path),
@@ -256,6 +275,7 @@ fn remove_source(
     original: &Metadata,
     folder: &Path,
     cancelled: &AtomicBool,
+    input: &[u8],
 ) -> Result<SourceStatus, RemoveError> {
     #[cfg(unix)]
     File::open(folder)
@@ -273,8 +293,73 @@ fn remove_source(
     if cancelled.load(Ordering::Relaxed) {
         return Ok(SourceStatus::KeptAfterCancellation);
     }
-    fs::remove_file(path).map_err(RemoveError::Delete)?;
-    Ok(SourceStatus::Deleted)
+    // Claim the directory entry first. Never unlink the public path after checking it.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let private = builder
+        .prefix(".tenka-")
+        .tempdir_in(parent)
+        .map_err(RemoveError::Delete)?
+        .keep();
+    let claimed = private.join("original");
+    if let Err(error) = fs::rename(path, &claimed) {
+        let _ = fs::remove_dir(private);
+        return Err(RemoveError::Delete(error));
+    }
+    let result = (|| {
+        let moved = fs::symlink_metadata(&claimed).map_err(RemoveError::CheckSource)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if moved.dev() != original.dev() || moved.ino() != original.ino() {
+                return Err(RemoveError::ChangedSource);
+            }
+        }
+        if !moved.is_file()
+            || moved.len() != original.len()
+            || moved.modified().map_err(RemoveError::CheckSource)?
+                != original.modified().map_err(RemoveError::CheckSource)?
+        {
+            return Err(RemoveError::ChangedSource);
+        }
+        let mut file = File::open(&claimed).map_err(RemoveError::CheckSource)?;
+        let mut buffer = [0; 65536];
+        for chunk in input.chunks(buffer.len()) {
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(SourceStatus::KeptAfterCancellation);
+            }
+            file.read_exact(&mut buffer[..chunk.len()])
+                .map_err(RemoveError::CheckSource)?;
+            if &buffer[..chunk.len()] != chunk {
+                return Err(RemoveError::ChangedSource);
+            }
+        }
+        if !source_matches(&moved, &file.metadata().map_err(RemoveError::CheckSource)?)
+            .map_err(RemoveError::CheckSource)?
+        {
+            return Err(RemoveError::ChangedSource);
+        }
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(SourceStatus::KeptAfterCancellation);
+        }
+        fs::remove_file(&claimed).map_err(RemoveError::Delete)?;
+        Ok(SourceStatus::Deleted)
+    })();
+    if !matches!(result, Ok(SourceStatus::Deleted))
+        && (fs::hard_link(&claimed, path).is_err() || fs::remove_file(&claimed).is_err())
+    {
+        return Err(RemoveError::Restore(claimed));
+    }
+    let _ = fs::remove_dir(private);
+    result
 }
 
 fn source_matches(original: &Metadata, current: &Metadata) -> io::Result<bool> {
@@ -412,5 +497,65 @@ mod tests {
         ));
         assert!(source.is_symlink());
         assert!(original.is_file());
+    }
+
+    #[test]
+    fn incomplete_or_multi_picture_jpegs_never_delete_the_source() {
+        let folder = tempfile::tempdir().unwrap();
+        let source = folder.path().join("photo.jpg");
+        image::RgbImage::new(128, 96).save(&source).unwrap();
+        let original = fs::read(&source).unwrap();
+        let mut mpo = original.clone();
+        mpo.splice(2..2, b"\xff\xe2\x00\x06MPF\0".iter().copied());
+        for data in [
+            original[..original.len() - 100].to_vec(),
+            [&original[..original.len() - 100], b"\xff\xd9"].concat(),
+            mpo,
+            original.repeat(2),
+        ] {
+            fs::write(&source, &data).unwrap();
+            for format in OutputFormat::ALL {
+                let result = convert_file(
+                    &source,
+                    folder.path(),
+                    Options {
+                        format,
+                        auto_resize: false,
+                    },
+                    OptimizationMode::Best,
+                    SourcePolicy::DeleteAfterSave,
+                    &AtomicBool::new(false),
+                );
+                assert!(matches!(
+                    result,
+                    Err(FileError::Conversion(
+                        crate::Error::InvalidJpeg | crate::Error::MultiPicture
+                    ))
+                ));
+                assert_eq!(fs::read(&source).unwrap(), data);
+            }
+        }
+    }
+
+    #[test]
+    fn changed_input_is_restored_and_long_names_remain_distinct() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("source.jpg");
+        fs::write(&path, b"new").unwrap();
+        let status = remove_source(
+            &path,
+            &fs::metadata(&path).unwrap(),
+            folder.path(),
+            &AtomicBool::new(false),
+            b"old",
+        );
+        assert!(matches!(status, Err(RemoveError::ChangedSource)));
+        assert_eq!(fs::read(path).unwrap(), b"new");
+        let name = PathBuf::from(format!("{}a.png", "Я".repeat(125)));
+        let save = || save_output_bytes(&name, folder.path(), OutputFormat::Webp, b"data").unwrap();
+        let first = save();
+        let second = save();
+        assert_ne!(first, second);
+        assert!(second.to_str().is_some());
     }
 }

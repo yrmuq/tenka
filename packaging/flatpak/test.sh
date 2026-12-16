@@ -9,16 +9,14 @@ sh shared-ci/desktop/install.sh dbus-daemon weston xvfb xauth x11-utils
 work=$(mktemp -d)
 cleanup() {
     rm -rf "$work"
-    if [ -n "${FLATPAK_USER_DIR:-}" ] && [ -d "$FLATPAK_USER_DIR" ]; then
-        find "$FLATPAK_USER_DIR" -depth -delete
-    fi
 }
 trap cleanup EXIT
 
 case "$channel" in
     test)
         export FLATPAK_USER_DIR
-        FLATPAK_USER_DIR=$(mktemp -d)
+        FLATPAK_USER_DIR="$work/flatpak"
+        mkdir -m 700 "$FLATPAK_USER_DIR"
         runtime=$(grep -E "^runtime-version: '[0-9]+\.[0-9]+'" "$manifest" | cut -d"'" -f2)
         test -n "$runtime"
         flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo

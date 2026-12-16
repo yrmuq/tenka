@@ -2,7 +2,11 @@
 
 pub mod files;
 mod jxl_header;
+mod metadata;
 mod raster;
+mod runner;
+use metadata::Tags;
+use runner::Runner;
 
 use std::{
     io::{BufRead, Seek},
@@ -12,7 +16,6 @@ use std::{
 
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use jpegxl_rs::{
-    ThreadsRunner,
     decode::PixelFormat,
     decoder_builder,
     encode::{EncoderFrame, EncoderSpeed},
@@ -22,7 +25,7 @@ use jpegxl_rs::{
 use thiserror::Error;
 
 pub const MAX_INPUT_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_PIXELS: u64 = 36_000_000;
+pub const MAX_PIXELS: u64 = 36_000_000;
 const MAX_JPEG_XL_PIXELS: u64 = 80_000_000;
 const MAX_SIDE: u32 = 16_383;
 pub const DEFAULT_QUALITY: u8 = 90;
@@ -34,6 +37,14 @@ const RESIZE_SCALES: [u32; 11] = [95, 90, 85, 80, 70, 60, 50, 40, 30, 20, 10];
 pub enum Error {
     #[error("Conversion cancelled")]
     Cancelled,
+    #[error("Image codec worker failed")]
+    Worker,
+    #[error("Metadata cannot be preserved safely")]
+    Metadata,
+    #[error("Incomplete or corrupt JPEG data")]
+    InvalidJpeg,
+    #[error("Multi-picture JPEG files are unsupported")]
+    MultiPicture,
     #[error("Only JPEG, PNG and WebP input is supported")]
     Format,
     #[error("Animated images are unsupported")]
@@ -194,21 +205,32 @@ impl Setting {
         )
     }
 
-    fn encode(self, image: &RgbaImage, runner: &Option<ThreadsRunner<'_>>) -> Result<Vec<u8>> {
+    fn encode(self, image: &RgbaImage, runner: &Option<Runner<'_>>) -> Result<Vec<u8>> {
+        self.encode_checked(image, runner, Encoding::default())
+    }
+
+    fn encode_checked(
+        self,
+        image: &RgbaImage,
+        runner: &Option<Runner<'_>>,
+        encoding: Encoding<'_>,
+    ) -> Result<Vec<u8>> {
+        let cancelled = encoding.cancelled;
+        check_cancelled(cancelled)?;
         match self {
             Self::Jxl(distance) if (0.0..=25.0).contains(&distance) && distance > 0.0 => {
-                encode_jxl(image, Some(distance), runner)
+                encode_jxl(image, Some(distance), runner, encoding)
             }
-            Self::JxlLossless => encode_jxl(image, None, runner),
+            Self::JxlLossless => encode_jxl(image, None, runner, encoding),
             Self::Webp(quality) if (0.0..=100.0).contains(&quality) => {
-                encode_webp(image, Some(quality))
+                encoding.webp(encode_webp(image, Some(quality), cancelled)?)
             }
-            Self::WebpLossless => encode_webp(image, None),
+            Self::WebpLossless => encoding.webp(encode_webp(image, None, cancelled)?),
             _ => Err(Error::Options),
         }
     }
 
-    fn decode(self, bytes: &[u8], runner: &Option<ThreadsRunner<'_>>) -> Result<RgbaImage> {
+    fn decode(self, bytes: &[u8], runner: &Option<Runner<'_>>) -> Result<RgbaImage> {
         if self == Self::JxlReversible {
             let normalize = jxl_header::needs_color_conversion(bytes, MAX_JPEG_XL_PIXELS)?;
             return decode_jxl(bytes, runner, normalize);
@@ -343,43 +365,170 @@ pub fn optimize_for_conversion(
     if bytes.len() as u64 > MAX_INPUT_BYTES {
         return Err(Error::Limits);
     }
-    let (source, reversible) = if options.format == OutputFormat::JpegXl
-        && image::guess_format(bytes).is_ok_and(|format| format == ImageFormat::Jpeg)
-    {
+    let jpeg = image::guess_format(bytes).is_ok_and(|format| format == ImageFormat::Jpeg);
+    let mut baseline = None;
+    let (source, tags) = if jpeg && options.format == OutputFormat::JpegXl {
         let dimensions = raster::reversible_jpeg_dimensions(bytes)?;
-        let encoded = encode_reversible_jpeg(bytes, dimensions);
-        check_cancelled(Some(cancelled))?;
         let large = raster::check_dimensions(dimensions.0, dimensions.1).is_err();
-        if large && mode == OptimizationMode::Best {
-            return Ok((dimensions, Some(encoded?)));
-        }
-        let source = if large {
+        let reversible = || encode_reversible_jpeg(bytes, dimensions, cancelled);
+        if large {
+            let encoded = reversible();
+            check_cancelled(Some(cancelled))?;
+            if mode == OptimizationMode::Best {
+                return Ok((dimensions, Some(encoded?)));
+            }
+            baseline = jpeg_fallback(encoded)?;
             match raster::decode_large_jpeg(bytes) {
-                Ok(image) => Source(image),
-                Err(error) => {
-                    check_cancelled(Some(cancelled))?;
-                    return encoded
-                        .map(|output| (dimensions, Some(output)))
-                        .or(Err(error));
-                }
+                Ok(image) => (Source(image), Tags::read(bytes)),
+                Err(_) if baseline.is_some() => return Ok((dimensions, baseline)),
+                Err(error) => return Err(error),
             }
         } else {
-            Source::decode(bytes)?
-        };
-        (source, encoded.ok())
+            let source = Source::decode(bytes)?;
+            check_cancelled(Some(cancelled))?;
+            let tags = Tags::read(bytes);
+            baseline = match &tags {
+                Ok(tags) => Some(jpeg_baseline(&source, tags, bytes, mode, cancelled)?),
+                Err(_) => jpeg_fallback(reversible())?,
+            };
+            (source, tags)
+        }
     } else {
-        (Source::decode(bytes)?, None)
+        let source = Source::decode(bytes)?;
+        if jpeg {
+            // Some decoders fill missing coefficients when EOI arrives inside a scan.
+            // Parse the scan without encoding a JPEG XL candidate for WebP.
+            let mut parser = encoder_builder().build()?;
+            let mut session = parser.jpeg_session()?;
+            match session.add_jpeg_frame(bytes) {
+                Ok(()) | Err(jpegxl_rs::EncodeError::NotSupported) => {}
+                Err(jpegxl_rs::EncodeError::BadInput) => return Err(Error::InvalidJpeg),
+                Err(error) => return Err(Error::JxlTranscode(error)),
+            }
+        }
+        (source, Tags::read(bytes))
     };
-
+    let tags = match tags {
+        Ok(tags) => tags,
+        Err(_) if baseline.is_some() => return Ok((source.dimensions(), baseline)),
+        Err(error) => return Err(error),
+    };
+    check_cancelled(Some(cancelled))?;
     let output = source.optimize_inner(
         options,
         bytes.len(),
         mode,
         options.format == OutputFormat::JpegXl,
-        Some(cancelled),
-        reversible,
-    )?;
-    Ok((source.dimensions(), output))
+        Encoding {
+            cancelled: Some(cancelled),
+            tags: Some(&tags),
+        },
+        baseline,
+    );
+    check_cancelled(Some(cancelled))?;
+    Ok((source.dimensions(), output?))
+}
+
+fn jpeg_fallback(result: Result<Output>) -> Result<Option<Output>> {
+    match result {
+        Err(Error::JxlTranscode(_)) => Ok(None),
+        other => other.map(Some),
+    }
+}
+
+fn jpeg_baseline(
+    source: &Source,
+    tags: &Tags,
+    bytes: &[u8],
+    mode: OptimizationMode,
+    cancelled: &AtomicBool,
+) -> Result<Output> {
+    let dimensions = source.dimensions();
+    let reversible = || encode_reversible_jpeg(bytes, dimensions, cancelled);
+    let lossless = || {
+        encode_output(
+            &source.0,
+            100.0,
+            Setting::JxlLossless,
+            &runner::with_cancel(Some(cancelled)),
+            Encoding {
+                cancelled: Some(cancelled),
+                tags: Some(tags),
+            },
+        )
+    };
+    // Both representations can win. Only overlap their working sets for smaller images.
+    if mode == OptimizationMode::Best
+        && !tags.present()
+        && u64::from(dimensions.0) * u64::from(dimensions.1) <= 4_000_000
+        && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+    {
+        return std::thread::scope(|scope| {
+            let jpeg = scope.spawn(reversible);
+            let pixels = lossless();
+            let original = jpeg.join().map_err(|_| Error::Worker)?;
+            check_cancelled(Some(cancelled))?;
+            choose_lossless(pixels, jpeg_fallback(original)?)
+        });
+    }
+    let original = jpeg_fallback(reversible())?;
+    check_cancelled(Some(cancelled))?;
+    match original {
+        Some(output) if output.bytes.len() <= tags.payload_size() => Ok(output),
+        original => choose_lossless(lossless(), original),
+    }
+}
+
+pub struct PreparedImage {
+    pub input: Vec<u8>,
+    pub dimensions: (u32, u32),
+    pub output: Option<Output>,
+}
+
+/// Only the caller can publish or delete files. A cancelled codec may finish its current native call.
+pub fn prepare_image(
+    input: Vec<u8>,
+    options: Options,
+    mode: OptimizationMode,
+    cancelled: &AtomicBool,
+) -> Result<PreparedImage> {
+    use std::sync::{Arc, Mutex, Weak, mpsc};
+    // Do not accumulate detached encoders across repeated cancel/resume cycles.
+    static DRAINING: Mutex<Weak<AtomicBool>> = Mutex::new(Weak::new());
+    check_cancelled(Some(cancelled))?;
+    while DRAINING.lock().unwrap().strong_count() != 0 {
+        std::thread::sleep(Duration::from_millis(25));
+        check_cancelled(Some(cancelled))?;
+    }
+    let run = move |stop: &AtomicBool| {
+        let (dimensions, output) = optimize_for_conversion(&input, options, mode, stop)?;
+        Ok(PreparedImage {
+            input,
+            dimensions,
+            output,
+        })
+    };
+    let flag = Arc::new(AtomicBool::new(false));
+    let stop = flag.clone();
+    let (send, receive) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("tenka-codec".into())
+        .spawn(move || {
+            let _ = send.send(run(&stop));
+        })
+        .map_err(|_| Error::Worker)?;
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            *DRAINING.lock().unwrap() = Arc::downgrade(&flag);
+            flag.store(true, Ordering::Relaxed);
+            return Err(Error::Cancelled);
+        }
+        match receive.recv_timeout(Duration::from_millis(25)) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Worker),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
 }
 
 pub struct Source(RgbaImage);
@@ -431,7 +580,14 @@ impl Source {
         source_bytes: usize,
         mode: OptimizationMode,
     ) -> Result<Option<Output>> {
-        self.optimize_inner(options, source_bytes, mode, false, None, None)
+        self.optimize_inner(
+            options,
+            source_bytes,
+            mode,
+            false,
+            Encoding::default(),
+            None,
+        )
     }
 
     /// Prefer an output smaller than the source. For JPEG XL, fall back to the smallest
@@ -448,7 +604,10 @@ impl Source {
             source_bytes,
             mode,
             options.format == OutputFormat::JpegXl,
-            Some(cancelled),
+            Encoding {
+                cancelled: Some(cancelled),
+                tags: None,
+            },
             None,
         )
     }
@@ -459,8 +618,8 @@ impl Source {
         source_bytes: usize,
         mode: OptimizationMode,
         jpeg_xl_fallback: bool,
-        cancelled: Option<&AtomicBool>,
-        reversible: Option<Output>,
+        encoding: Encoding<'_>,
+        baseline: Option<Output>,
     ) -> Result<Option<Output>> {
         let detailed = mode != OptimizationMode::Best;
         let min_quality = match mode {
@@ -471,109 +630,79 @@ impl Source {
             min_quality: f64::from(min_quality),
             max_bytes: usize::MAX,
             detailed,
-            exhaustive: false,
-            cancelled,
+            encoding,
         };
         search.check_cancelled()?;
-        let runner = parallel_runner();
-        let (width, height) = self.dimensions();
-        let baseline = match reversible {
-            Some(jpeg) if raster::check_dimensions(width, height).is_err() => jpeg,
-            reversible => {
-                let lossless = options.format.lossless_setting();
-                let pixel_lossless = encode_output(&self.0, 100.0, lossless, &runner);
-                match (pixel_lossless, reversible) {
-                    (Ok(pixels), Some(jpeg)) if jpeg.bytes.len() <= pixels.bytes.len() => jpeg,
-                    (Err(_), Some(jpeg)) => jpeg,
-                    (pixels, _) => pixels?,
-                }
-            }
+        let runner = runner::with_cancel(encoding.cancelled);
+        let baseline = match baseline {
+            Some(output) => output,
+            None => encode_output(
+                &self.0,
+                100.0,
+                options.format.lossless_setting(),
+                &runner,
+                encoding,
+            )?,
         };
         search.check_cancelled()?;
         search.max_bytes = output_budget(source_bytes, baseline.bytes.len());
         let fits = baseline.bytes.len() <= search.max_bytes;
         let mut baseline = Some(baseline);
-        let smaller = if mode == OptimizationMode::Cheap {
-            let mut smallest: Option<Output> = fits.then(|| baseline.take().unwrap());
-            self.visit_candidates(options, search, &runner, |candidate| {
-                if smallest.as_ref().is_none_or(|current| {
-                    candidate.bytes.len() < current.bytes.len()
-                        || candidate.bytes.len() == current.bytes.len()
-                            && candidate.quality > current.quality
-                }) {
-                    smallest = Some(candidate);
-                }
-            })?;
-            smallest
-        } else if detailed {
-            const CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
-            let mut cached_bytes = 0usize;
-            let mut candidates = Vec::new();
-            if fits {
-                let base = baseline.take().unwrap();
-                cached_bytes += base.bytes.len();
-                candidates.push(Candidate::from_output(base, true));
-            }
-            self.visit_candidates(options, search, &runner, |output| {
-                let keep_bytes =
-                    cached_bytes.saturating_add(output.bytes.len()) <= CACHE_BUDGET_BYTES;
-                if keep_bytes {
-                    cached_bytes += output.bytes.len();
-                }
-                candidates.push(Candidate::from_output(output, keep_bytes));
-            })?;
-            if let Some(index) = economical_candidate(&candidates, mode) {
-                let candidate = candidates.swap_remove(index);
-                let (width, height) = candidate.dimensions;
-                let quality = candidate.quality;
-                let setting = candidate.setting;
-                if let Some(output) = candidate.into_output() {
-                    Some(output)
-                } else {
-                    search.check_cancelled()?;
-                    let image = raster::limit_size(&self.0, width.max(height));
-                    let output = encode_output(&image, quality, setting, &runner)?;
-                    (output.bytes.len() <= search.max_bytes).then_some(output)
-                }
-            } else {
-                None
-            }
-        } else {
-            if fits {
-                return Ok(baseline);
-            }
-            let mut best: Option<Output> = None;
-            self.visit_candidates(options, search, &runner, |candidate| {
-                if best.as_ref().is_none_or(|current| {
-                    candidate
-                        .quality
-                        .total_cmp(&current.quality)
-                        .then_with(|| current.bytes.len().cmp(&candidate.bytes.len()))
-                        .is_gt()
-                }) {
-                    best = Some(candidate);
-                }
-            })?;
-            best
-        };
-        if smaller.is_some() || !jpeg_xl_fallback {
-            return Ok(smaller);
+        if fits && mode == OptimizationMode::Best {
+            return Ok(baseline);
         }
-
-        let mut smallest =
-            baseline.expect("baseline is still available when no smaller candidate fit");
-        search.max_bytes = smallest.bytes.len();
-        search.detailed = true;
-        search.exhaustive = true;
-        self.visit_candidates(options, search, &runner, |candidate| {
-            if candidate.bytes.len() < smallest.bytes.len()
-                || candidate.bytes.len() == smallest.bytes.len()
-                    && candidate.quality > smallest.quality
-            {
-                smallest = candidate;
+        let mut fallback = None;
+        if jpeg_xl_fallback && !fits {
+            search.max_bytes = baseline.as_ref().unwrap().bytes.len();
+            search.detailed = true;
+            fallback = baseline.take();
+        }
+        let mut best = None;
+        let mut candidates = Vec::new();
+        let mut cached = 0usize;
+        let mut consider = |output: Output| {
+            if output.bytes.len() >= source_bytes {
+                if fallback.as_ref().is_some_and(|old| smaller(&output, old)) {
+                    fallback = Some(output);
+                }
+                return;
             }
-        })?;
-        Ok(Some(smallest))
+            if mode == OptimizationMode::Balance {
+                let keep = output.setting.is_lossless()
+                    || cached.saturating_add(output.bytes.len()) <= 64 * 1024 * 1024;
+                if keep {
+                    cached += output.bytes.len();
+                }
+                candidates.push(Candidate::from_output(output, keep));
+            } else if best.as_ref().is_none_or(|old: &Output| match mode {
+                OptimizationMode::Best => {
+                    output.quality > old.quality
+                        || output.quality == old.quality && output.bytes.len() < old.bytes.len()
+                }
+                _ => smaller(&output, old),
+            }) {
+                best = Some(output);
+            }
+        };
+        if fits {
+            consider(baseline.take().unwrap());
+        }
+        self.visit_candidates(options, search, &runner, consider)?;
+        if let Some(index) = economical_candidate(&candidates, mode) {
+            let candidate = candidates.swap_remove(index);
+            let (width, height) = candidate.dimensions;
+            let (setting, quality) = (candidate.setting, candidate.quality);
+            best = if let Some(output) = candidate.into_output() {
+                Some(output)
+            } else {
+                search.check_cancelled()?;
+                let image = raster::limit_size(&self.0, width.max(height));
+                let output = encode_output(&image, quality, setting, &runner, encoding)?;
+                (output.bytes.len() <= search.max_bytes && output.bytes.len() < source_bytes)
+                    .then_some(output)
+            };
+        }
+        Ok(best.or(fallback))
     }
 
     /// Optimize for a minimum similarity score from 1 to 100.
@@ -584,7 +713,7 @@ impl Source {
         }
         let runner = parallel_runner();
         let lossless = options.format.lossless_setting();
-        let mut best = encode_output(&self.0, 100.0, lossless, &runner)?;
+        let mut best = encode_output(&self.0, 100.0, lossless, &runner, Encoding::default())?;
         if min_quality == 100 {
             return Ok(best);
         }
@@ -595,8 +724,7 @@ impl Source {
                 min_quality: f64::from(min_quality),
                 max_bytes: usize::MAX,
                 detailed: false,
-                exhaustive: false,
-                cancelled: None,
+                encoding: Encoding::default(),
             },
             &runner,
             |candidate| {
@@ -612,7 +740,7 @@ impl Source {
         &self,
         options: Options,
         search: Search<'_>,
-        runner: &Option<ThreadsRunner<'_>>,
+        runner: &Option<Runner<'_>>,
         mut visit: impl FnMut(Output),
     ) -> Result<()> {
         search.check_cancelled()?;
@@ -630,13 +758,14 @@ impl Source {
                 if image.dimensions() == previous_dimensions {
                     continue;
                 }
-                let Some(quality) =
-                    accepted_quality(reference.compare(&image)?, search.min_quality)
-                else {
-                    break;
+                let Some(quality) = accepted_quality(
+                    reference.compare_checked(&image, search.encoding.cancelled)?,
+                    search.min_quality,
+                ) else {
+                    continue;
                 };
                 previous_dimensions = image.dimensions();
-                let candidate = encode_output(&image, quality, lossless, runner)?;
+                let candidate = encode_output(&image, quality, lossless, runner, search.encoding)?;
                 if candidate.bytes.len() <= search.max_bytes {
                     visit(candidate);
                 }
@@ -698,6 +827,18 @@ impl Candidate {
     }
 }
 
+fn choose_lossless(pixels: Result<Output>, jpeg: Option<Output>) -> Result<Output> {
+    match (pixels, jpeg) {
+        (Ok(pixels), Some(jpeg)) if jpeg.bytes.len() <= pixels.bytes.len() => Ok(jpeg),
+        (Err(_), Some(jpeg)) => Ok(jpeg),
+        (pixels, _) => pixels,
+    }
+}
+
+fn smaller(a: &Output, b: &Output) -> bool {
+    a.bytes.len() < b.bytes.len() || a.bytes.len() == b.bytes.len() && a.quality > b.quality
+}
+
 fn economical_candidate(candidates: &[Candidate], mode: OptimizationMode) -> Option<usize> {
     let (cheap_index, cheap) = candidates.iter().enumerate().min_by(|(_, a), (_, b)| {
         a.bytes
@@ -751,10 +892,11 @@ fn encode_output(
     image: &RgbaImage,
     quality: f64,
     setting: Setting,
-    runner: &Option<ThreadsRunner<'_>>,
+    runner: &Option<Runner<'_>>,
+    encoding: Encoding<'_>,
 ) -> Result<Output> {
     Ok(Output {
-        bytes: setting.encode(image, runner)?,
+        bytes: setting.encode_checked(image, runner, encoding)?,
         dimensions: image.dimensions(),
         quality,
         setting,
@@ -765,18 +907,32 @@ fn output_budget(source_bytes: usize, lossless_bytes: usize) -> usize {
     source_bytes.saturating_sub(1).min(lossless_bytes)
 }
 
+#[derive(Clone, Copy, Default)]
+struct Encoding<'a> {
+    cancelled: Option<&'a AtomicBool>,
+    tags: Option<&'a Tags>,
+}
+
+impl Encoding<'_> {
+    fn webp(self, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        match self.tags {
+            Some(tags) => tags.add_to_webp(bytes),
+            None => Ok(bytes),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Search<'a> {
     min_quality: f64,
     max_bytes: usize,
     detailed: bool,
-    exhaustive: bool,
-    cancelled: Option<&'a AtomicBool>,
+    encoding: Encoding<'a>,
 }
 
 impl Search<'_> {
     fn check_cancelled(self) -> Result<()> {
-        check_cancelled(self.cancelled)
+        check_cancelled(self.encoding.cancelled)
     }
 }
 
@@ -792,7 +948,7 @@ fn probe_compression(
     reference: &raster::QualityReference<'_>,
     search: Search<'_>,
     lossy: &[Setting],
-    runner: &Option<ThreadsRunner<'_>>,
+    runner: &Option<Runner<'_>>,
     visit: &mut impl FnMut(Output),
 ) -> Result<()> {
     let dimensions = image.dimensions();
@@ -802,7 +958,7 @@ fn probe_compression(
 
     for &setting in lossy {
         search.check_cancelled()?;
-        let bytes = setting.encode(image, runner)?;
+        let bytes = setting.encode_checked(image, runner, search.encoding)?;
         search.check_cancelled()?;
         if bytes.len() > search.max_bytes {
             continue;
@@ -810,7 +966,10 @@ fn probe_compression(
         let decoded = decode_candidate(&bytes, dimensions, setting, runner)?;
         search.check_cancelled()?;
         let quality = if raster::alpha_equal(image, &decoded) {
-            accepted_quality(reference.compare(&decoded)?, search.min_quality)
+            accepted_quality(
+                reference.compare_checked(&decoded, search.encoding.cancelled)?,
+                search.min_quality,
+            )
         } else {
             None
         };
@@ -821,8 +980,6 @@ fn probe_compression(
                 quality,
                 setting,
             });
-        } else if !search.exhaustive {
-            break;
         }
     }
     Ok(())
@@ -832,7 +989,7 @@ fn decode_candidate(
     bytes: &[u8],
     dimensions: (u32, u32),
     setting: Setting,
-    runner: &Option<ThreadsRunner<'_>>,
+    runner: &Option<Runner<'_>>,
 ) -> Result<RgbaImage> {
     let decoded = setting.decode(bytes, runner)?;
     if decoded.dimensions() != dimensions {
@@ -841,22 +998,26 @@ fn decode_candidate(
     Ok(decoded)
 }
 
-fn parallel_runner() -> Option<ThreadsRunner<'static>> {
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(4);
-    ThreadsRunner::new(None, Some(workers))
+fn parallel_runner() -> Option<Runner<'static>> {
+    runner::with_cancel(None)
 }
 
-fn encode_reversible_jpeg(bytes: &[u8], dimensions: (u32, u32)) -> Result<Output> {
-    let runner = parallel_runner();
+fn encode_reversible_jpeg(
+    bytes: &[u8],
+    dimensions: (u32, u32),
+    cancelled: &AtomicBool,
+) -> Result<Output> {
+    let runner = runner::with_cancel(Some(cancelled));
     let encoded = encoder_builder()
         .use_container(true)
         .uses_original_profile(true)
         .maybe_parallel_runner(runner.as_ref().map(|runner| runner as &dyn ParallelRunner))
         .build()
         .and_then(|mut encoder| encoder.encode_jpeg(bytes))
-        .map_err(Error::JxlTranscode)?;
+        .map_err(|error| match error {
+            jpegxl_rs::EncodeError::BadInput => Error::InvalidJpeg,
+            other => Error::JxlTranscode(other),
+        })?;
     Ok(Output {
         bytes: encoded,
         dimensions,
@@ -868,10 +1029,12 @@ fn encode_reversible_jpeg(bytes: &[u8], dimensions: (u32, u32)) -> Result<Output
 fn encode_jxl(
     image: &RgbaImage,
     distance: Option<f32>,
-    runner: &Option<ThreadsRunner<'_>>,
+    runner: &Option<Runner<'_>>,
+    encoding: Encoding<'_>,
 ) -> Result<Vec<u8>> {
     let lossless = distance.is_none();
     let builder = encoder_builder()
+        .use_container(encoding.tags.is_some_and(Tags::present))
         .has_alpha(true)
         .lossless(lossless)
         .uses_original_profile(lossless)
@@ -883,13 +1046,20 @@ fn encode_jxl(
         })
         .maybe_parallel_runner(runner.as_ref().map(|runner| runner as &dyn ParallelRunner));
     let frame = EncoderFrame::new(image.as_raw()).num_channels(4);
-    builder
-        .build()?
+    let mut encoder = builder.build()?;
+    if let Some(tags) = encoding.tags {
+        tags.add_to_jxl(&mut encoder);
+    }
+    encoder
         .encode_frame::<u8>(&frame, image.width(), image.height())
         .map_err(Error::JxlEncode)
 }
 
-fn encode_webp(image: &RgbaImage, quality: Option<f32>) -> Result<Vec<u8>> {
+fn encode_webp(
+    image: &RgbaImage,
+    quality: Option<f32>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Vec<u8>> {
     use libwebp_sys::{
         WEBP_MAX_DIMENSION, WebPConfig, WebPEncode, WebPMemoryWrite, WebPMemoryWriter,
         WebPMemoryWriterClear, WebPMemoryWriterInit, WebPPicture, WebPPictureFree,
@@ -909,6 +1079,15 @@ fn encode_webp(image: &RgbaImage, quality: Option<f32>) -> Result<Vec<u8>> {
     picture.use_argb = 1;
     picture.width = width as i32;
     picture.height = height as i32;
+    unsafe extern "C" fn progress(_: i32, picture: *const WebPPicture) -> i32 {
+        // SAFETY: WebPEncode is synchronous and the caller retains both objects.
+        let flag = unsafe { &*(*picture).user_data.cast::<AtomicBool>() };
+        i32::from(!flag.load(Ordering::Relaxed))
+    }
+    if let Some(flag) = cancelled {
+        picture.user_data = std::ptr::from_ref(flag).cast_mut().cast();
+        picture.progress_hook = Some(progress);
+    }
     let mut writer = MaybeUninit::<WebPMemoryWriter>::uninit();
 
     // SAFETY: The RGBA image supplies width * height pixels with a checked stride. The
@@ -929,13 +1108,14 @@ fn encode_webp(image: &RgbaImage, quality: Option<f32>) -> Result<Vec<u8>> {
         };
         WebPPictureFree(&mut picture);
         WebPMemoryWriterClear(&mut writer);
+        check_cancelled(cancelled)?;
         result
     }
 }
 
 fn decode_jxl(
     bytes: &[u8],
-    runner: &Option<ThreadsRunner<'_>>,
+    runner: &Option<Runner<'_>>,
     normalize_profile: bool,
 ) -> Result<RgbaImage> {
     let builder = decoder_builder()
@@ -1281,5 +1461,43 @@ mod tests {
         .expect("candidate must pass both similarity checks against the original");
         assert!(checked >= f64::from(DEFAULT_QUALITY));
         assert_eq!(checked, output.quality);
+    }
+
+    #[test]
+    fn metadata_survives_both_formats_after_rotation() {
+        use image::ImageEncoder;
+        let exif=b"II*\0\x08\0\0\0\x02\0\x0f\x01\x02\0\x04\0\0\0Cam\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        let mut input = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut input);
+        encoder.set_exif_metadata(exif.to_vec()).unwrap();
+        encoder
+            .write_image(
+                &vec![75; 128 * 96 * 3],
+                128,
+                96,
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        for format in OutputFormat::ALL {
+            let (_, output) = optimize_for_conversion(
+                &input,
+                Options {
+                    format,
+                    auto_resize: false,
+                },
+                OptimizationMode::Best,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let output = output.unwrap();
+            let details = inspect_image(&output.bytes).unwrap();
+            assert_eq!(details.dimensions, Some((96, 128)));
+            assert!(
+                details
+                    .exif
+                    .iter()
+                    .any(|(tag, value)| tag == "Make" && value.contains("Cam"))
+            );
+        }
     }
 }

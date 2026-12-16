@@ -116,6 +116,7 @@ pub fn run(
                 system_theme: SystemTheme::new(&creation.egui_ctx),
                 images: Vec::new(),
                 next: 0,
+                texture_bytes: 0,
                 loading: None,
                 picker: None,
                 camera: Camera::default(),
@@ -134,6 +135,7 @@ struct Comparison {
     system_theme: SystemTheme,
     images: Vec<Entry>,
     next: usize,
+    texture_bytes: usize,
     loading: Option<Receiver<Result<ComparisonPixels, Failure>>>,
     picker: Option<Receiver<Vec<PathBuf>>>,
     camera: Camera,
@@ -193,6 +195,19 @@ impl Comparison {
             entry.view = match receiver.try_recv() {
                 Ok(Ok(image)) => {
                     let [width, height] = image.dimensions;
+                    const BUDGET: usize = 512 * 1024 * 1024;
+                    let bytes = width * height * 4;
+                    if self.texture_bytes + bytes > BUDGET {
+                        entry.view = EntryView::Failed(Failure {
+                            label: 243,
+                            detail: String::new(),
+                        });
+                        self.next += 1;
+                        self.loading = None;
+                        context.request_repaint();
+                        return;
+                    }
+                    self.texture_bytes += bytes;
                     let tiles = image
                         .tiles
                         .into_iter()
@@ -416,6 +431,23 @@ impl eframe::App for Comparison {
                     .clicked()
             {
                 self.pick_images(context);
+            }
+            if !self.images.is_empty()
+                && ui
+                    .put(
+                        Rect::from_min_size(
+                            controls.right_top() - vec2(100.0, 0.0),
+                            vec2(100.0, ADD_IMAGES_SIZE.y),
+                        ),
+                        egui::Button::new(self.catalog.text(23)),
+                    )
+                    .clicked()
+            {
+                self.images.clear();
+                self.texture_bytes = 0;
+                self.next = 0;
+                self.loading = None;
+                self.camera = Camera::default();
             }
         });
         self.load_images(context);
