@@ -1,0 +1,163 @@
+use eframe::egui::{self, Rect, Sense, Ui, pos2, vec2};
+use std::collections::BTreeMap;
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct Layout {
+    // Each image count has its own row heights and one set of column widths per row.
+    grids: BTreeMap<usize, Vec<Vec<f32>>>,
+}
+
+fn boundaries(count: usize, length: f32, saved: &[f32]) -> Vec<f32> {
+    let minimum = 64.0_f32.min(length / count as f32 * 0.8);
+    let mut result = vec![0.0];
+    for index in 1..count {
+        let desired = saved
+            .get(index - 1)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(index as f32 / count as f32)
+            * length;
+        result.push(desired.clamp(
+            result[index - 1] + minimum,
+            length - minimum * (count - index) as f32,
+        ));
+    }
+    result.push(length);
+    result
+}
+
+impl Layout {
+    pub(super) fn load(storage: Option<&dyn eframe::Storage>) -> Self {
+        storage
+            .and_then(|s| s.get_string("comparison_layout"))
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn save(&self, storage: &mut dyn eframe::Storage) {
+        if let Ok(json) = serde_json::to_string(self) {
+            storage.set_string("comparison_layout", json);
+        }
+    }
+
+    pub(super) fn cells(&self, area: Rect, count: usize, captions: bool) -> Vec<Rect> {
+        let rows = super::comparison::row_count(count);
+        let cuts = |axis| {
+            self.grids
+                .get(&count)
+                .and_then(|grid| grid.get(axis))
+                .map_or(&[][..], Vec::as_slice)
+        };
+        let y = boundaries(
+            rows,
+            area.height().max(0.0),
+            if captions { &[] } else { cuts(0) },
+        );
+        let mut cells = Vec::with_capacity(count);
+        for row in 0..rows {
+            let columns = count / rows + usize::from(row < count % rows);
+            let x = boundaries(columns, area.width().max(0.0), cuts(row + 1));
+            for pair in x.windows(2) {
+                cells.push(Rect::from_min_max(
+                    area.min + vec2(pair[0], y[row]),
+                    area.min + vec2(pair[1], y[row + 1]),
+                ));
+            }
+        }
+        cells
+    }
+
+    pub(super) fn handles(&mut self, ui: &mut Ui, area: Rect, cells: &[Rect]) {
+        let count = cells.len();
+        let rows = super::comparison::row_count(count);
+        let mut offset = 0;
+        for row in 0..rows {
+            let columns = count / rows + usize::from(row < count % rows);
+            for col in 0..columns {
+                let cell = cells[offset + col];
+                let (axis, index, length, parts, hit, cursor) = if col > 0 {
+                    (
+                        row + 1,
+                        col,
+                        area.width(),
+                        columns,
+                        Rect::from_center_size(cell.left_center(), vec2(10.0, cell.height())),
+                        egui::CursorIcon::ResizeHorizontal,
+                    )
+                } else if row > 0 {
+                    (
+                        0,
+                        row,
+                        area.height(),
+                        rows,
+                        Rect::from_center_size(
+                            pos2(area.center().x, cell.top()),
+                            vec2(area.width(), 10.0),
+                        ),
+                        egui::CursorIcon::ResizeVertical,
+                    )
+                } else {
+                    continue;
+                };
+                let response = ui
+                    .interact(
+                        hit,
+                        ui.scope_id().with(("divider", count, axis, index)),
+                        Sense::drag(),
+                    )
+                    .on_hover_cursor(cursor);
+                if response.hovered() || response.dragged() {
+                    ui.painter().rect_filled(
+                        hit,
+                        0,
+                        ui.visuals().selection.bg_fill.gamma_multiply(0.55),
+                    );
+                }
+                if length > 0.0 && response.dragged() {
+                    let grid = self.grids.entry(count).or_default();
+                    grid.resize_with(rows + 1, Vec::new);
+                    let mut cuts = boundaries(parts, length, &grid[axis]);
+                    let minimum = 64.0_f32.min(length / parts as f32 * 0.8);
+                    let delta = if axis == 0 {
+                        response.drag_delta().y
+                    } else {
+                        response.drag_delta().x
+                    };
+                    let low = cuts[index - 1] + minimum;
+                    let high = cuts[index + 1] - minimum;
+                    cuts[index] = (cuts[index] + delta).clamp(low, high.max(low));
+                    grid[axis] = cuts[1..parts].iter().map(|value| value / length).collect();
+                    ui.ctx().request_repaint();
+                }
+            }
+            offset += columns;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn proportions_survive_resize_and_invalid_cuts_cannot_collapse_cells() {
+        let mut layout = Layout::default();
+        layout
+            .grids
+            .insert(5, vec![vec![0.4], vec![0.2, 0.8], vec![0.6]]);
+        let layout: Layout =
+            serde_json::from_str(&serde_json::to_string(&layout).unwrap()).unwrap();
+        for scale in [1.0, 1.5, 2.0] {
+            let area = Rect::from_min_size(pos2(10.0, 15.0), vec2(500.0, 400.0) * scale);
+            let cells = layout.cells(area, 5, false);
+            assert_eq!(cells[0].size(), vec2(100.0, 160.0) * scale);
+            assert_eq!(cells[0].right(), cells[1].left());
+            assert_eq!(cells[1].bottom(), cells[3].top());
+            assert_eq!(cells[4].max, area.max);
+            assert_eq!(layout.cells(area, 5, true)[1].x_range(), cells[1].x_range());
+        }
+        for width in [12.0, 500.0] {
+            let cuts = boundaries(4, width, &[2.0, -1.0, f32::NAN]);
+            assert!(cuts.windows(2).all(|p| p[0] < p[1]));
+        }
+    }
+}

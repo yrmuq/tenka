@@ -94,7 +94,7 @@ pub fn run(
     );
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_app_id("io.github.yrmuq.tenka.compare")
+            .with_app_id(format!("{}.compare", crate::APP_ID))
             .with_icon(icon)
             .with_inner_size([1000.0, 680.0])
             .with_min_inner_size([320.0, 240.0])
@@ -121,6 +121,7 @@ pub fn run(
                 picker: None,
                 camera: Camera::default(),
                 split: true,
+                layout: crate::comparison_layout::Layout::load(creation.storage),
             };
             comparison.add(paths);
             Ok(Box::new(comparison))
@@ -140,6 +141,7 @@ struct Comparison {
     picker: Option<Receiver<Vec<PathBuf>>>,
     camera: Camera,
     split: bool,
+    layout: crate::comparison_layout::Layout,
 }
 
 struct Entry {
@@ -273,7 +275,10 @@ impl Comparison {
             return;
         }
 
-        let regions = cells(area, self.images.len())
+        let cells = self.layout.cells(area, self.images.len(), false);
+        let regions = cells
+            .iter()
+            .copied()
             .into_iter()
             .map(|cell| if self.split { cell } else { cell.shrink(1.0) })
             .collect::<Vec<_>>();
@@ -340,6 +345,7 @@ impl Comparison {
             }
         }
 
+        self.layout.handles(ui, area, &cells);
         if self.split && regions.len() > 1 {
             let painter = ui.painter_at(area);
             for stroke in [
@@ -376,7 +382,9 @@ impl Comparison {
                             vec2(ui.available_width(), height),
                             Sense::hover(),
                         );
-                        for (entry, cell) in self.images.iter().zip(cells(area, count)) {
+                        for (entry, cell) in
+                            self.images.iter().zip(self.layout.cells(area, count, true))
+                        {
                             ui.put(
                                 cell.shrink2(vec2(6.0, 0.0)),
                                 Label::new(RichText::new(file_name(&entry.path)).size(26.0))
@@ -390,6 +398,10 @@ impl Comparison {
 }
 
 impl eframe::App for Comparison {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.layout.save(storage);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let context = &ui.ctx().clone();
         if let Some(preferences) = self
@@ -458,22 +470,7 @@ impl eframe::App for Comparison {
     }
 }
 
-fn cells(area: Rect, count: usize) -> Vec<Rect> {
-    let rows = row_count(count);
-    let height = area.height() / rows as f32;
-    let mut cells = Vec::with_capacity(count);
-    for row in 0..rows {
-        let count_in_row = count / rows + usize::from(row < count % rows);
-        let width = area.width() / count_in_row as f32;
-        for column in 0..count_in_row {
-            let top_left = area.min + vec2(column as f32 * width, row as f32 * height);
-            cells.push(Rect::from_min_size(top_left, vec2(width, height)));
-        }
-    }
-    cells
-}
-
-fn row_count(count: usize) -> usize {
+pub(super) fn row_count(count: usize) -> usize {
     let columns = count.div_ceil(count.isqrt());
     count.div_ceil(columns)
 }

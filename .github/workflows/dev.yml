@@ -4,6 +4,10 @@ run-name: Development ${{ github.sha }} / ${{ inputs.include_flatpak && 'appimag
 on:
   workflow_dispatch:
     inputs:
+      screenshots:
+        description: Capture the dev AppImage in both themes
+        type: boolean
+        default: false
       include_flatpak:
         description: Include an x86_64 Flatpak test bundle
         type: boolean
@@ -29,3 +33,32 @@ jobs:
     uses: yrmuq/.github/.github/workflows/dev-draft.yml@main
     with:
       include_flatpak: ${{ inputs.include_flatpak || false }}
+  screenshots:
+    needs: dev
+    if: inputs.screenshots && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-26.04
+    permissions: {contents: read, actions: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: yrmuq/.github
+          path: shared-ci
+          ref: main
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-x86_64-appimage
+          digest-mismatch: error
+          path: dist
+      - run: |
+          sh shared-ci/desktop/install.sh xvfb xauth x11-utils imagemagick fonts-dejavu-core
+          dbus-run-session -- xvfb-run -a bash packaging/tests/screenshots.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: screenshots
+          path: screenshots/
+          if-no-files-found: error
+          retention-days: 7

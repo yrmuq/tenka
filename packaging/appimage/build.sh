@@ -14,7 +14,9 @@ if ! command -v cmake >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1 || ! c
     sh shared-ci/desktop/install.sh cmake g++ patchelf
 fi
 
-cargo build --release --locked -p tenka
+export CHANNEL=${CHANNEL:-test}
+. packaging/channel.sh
+cargo build --release --locked -p tenka $channel_features
 
 mkdir -p "$root/dist"
 appdir=$(mktemp -d "$root/dist/.appimage.XXXXXX")
@@ -42,9 +44,8 @@ install -m 644 /usr/share/doc/libxcb-xkb1/copyright "$notices/libxcb-COPYRIGHT"
 patchelf --set-rpath '$ORIGIN/../lib' "$binary"
 patchelf --set-rpath '$ORIGIN/xkb' "$xkb"
 
-install -m 644 packaging/io.github.yrmuq.tenka.desktop assets/io.github.yrmuq.tenka.png "$app_root/"
+install_launcher "$app_root" "$app_root"
 ln -s usr/bin/tenka "$app_root/AppRun"
 
 export APP_NAME=${APP_NAME:-Tenka}
-export CHANNEL=${CHANNEL:-test}
 sh shared-ci/desktop/appimage.sh "$app_root"

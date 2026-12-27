@@ -1,6 +1,7 @@
 mod about;
 mod cli;
 mod comparison;
+mod comparison_layout;
 mod estimate;
 mod file_drop;
 mod icons;
@@ -44,16 +45,34 @@ const ADD_IMAGES_SIZE: egui::Vec2 = egui::vec2(34.0, 30.0);
 const ACTION_GAP: f32 = 15.0;
 const DROP_AREA_SIDE_MARGIN: i8 = 20;
 const SELECTOR_WIDTH: f32 = 96.0;
-const APP_ID: &str = "io.github.yrmuq.tenka";
+const STABLE: bool = cfg!(feature = "stable-channel");
+const APP_ID: &str = if STABLE {
+    "io.github.yrmuq.tenka"
+} else {
+    "io.github.yrmuq.tenka.Dev"
+};
+
+fn app_version() -> &'static str {
+    if STABLE || !env!("CARGO_PKG_VERSION_PRE").is_empty() {
+        env!("CARGO_PKG_VERSION")
+    } else {
+        concat!(env!("CARGO_PKG_VERSION"), "-dev.1")
+    }
+}
 const APP_ICON: &[u8] = include_bytes!("../../../assets/io.github.yrmuq.tenka.png");
 
 fn app_title(uppercase: bool) -> &'static str {
-    if uppercase { "TENKA" } else { "Tenka" }
+    match (STABLE, uppercase) {
+        (true, false) => "Tenka",
+        (true, true) => "TENKA",
+        (false, false) => "Tenka dev",
+        (false, true) => "TENKA dev",
+    }
 }
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("[E209] Could not start Tenka: {error}");
+        eprintln!("[E209] Could not start {}: {error}", app_title(false));
         std::process::exit(1);
     }
 }
@@ -264,7 +283,10 @@ impl Tenka {
             scanned_inputs,
             scans_pending: 0,
             input_probes: jobs::probe_inputs(),
-            file_column_fraction: 0.5,
+            file_column_fraction: read("file_column_fraction")
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+                .unwrap_or(0.5),
             folder: None,
             format,
             mode,
@@ -1524,6 +1546,10 @@ impl eframe::App for Tenka {
             OptimizationMode::Cheap => "cheap",
         };
         storage.set_string("optimization_mode", mode.into());
+        storage.set_string(
+            "file_column_fraction",
+            self.file_column_fraction.to_string(),
+        );
         self.window_size.save(storage);
     }
 }
@@ -1693,10 +1719,13 @@ mod tests {
         assert_eq!(app.mode, OptimizationMode::Best);
         assert_eq!(app.format, OutputFormat::JpegXl);
 
+        assert_eq!(app.file_column_fraction, 0.5);
+        app.file_column_fraction = 0.63;
         app.mode = OptimizationMode::Cheap;
         app.format = OutputFormat::Webp;
         app.save(&mut storage);
         let restarted = start(&storage);
+        assert_eq!(restarted.file_column_fraction, 0.63);
         assert_eq!(restarted.mode, OptimizationMode::Cheap);
         assert_eq!(restarted.format, OutputFormat::Webp);
         assert_eq!(restarted.language, "en");
@@ -1780,7 +1809,7 @@ mod tests {
             }
         };
         let main = render(Vec::new());
-        assert!(text_position(&main, "Tenka").is_none());
+        assert!(text_position(&main, app_title(false)).is_none());
         check_toolbar(&main, ToolsPosition::Right);
         let drop_area = main
             .shapes
@@ -1819,8 +1848,12 @@ mod tests {
             "Repository",
             "GitHub",
             "License",
-            env!("CARGO_PKG_VERSION"),
-            "Check for updates",
+            app_version(),
+            if STABLE {
+                "Check for updates"
+            } else {
+                "Dev builds"
+            },
             "Component",
             "Upstream",
             "Integration details",
@@ -1901,7 +1934,7 @@ mod tests {
         assert!(output.viewport_output[&egui::ViewportId::ROOT]
             .commands
             .iter()
-            .any(|command| matches!(command, egui::ViewportCommand::Title(title) if title == "TENKA")));
+            .any(|command| matches!(command, egui::ViewportCommand::Title(title) if title == app_title(true))));
 
         let reset = text_position(&render(Vec::new()), "Reset").unwrap();
         let output = render(click(reset));
@@ -1913,7 +1946,7 @@ mod tests {
         );
         assert!(commands.iter().any(|command| matches!(command, egui::ViewportCommand::InnerSize(size) if *size == MAIN_WINDOW_SIZE)));
         assert!(commands.iter().any(
-            |command| matches!(command, egui::ViewportCommand::Title(title) if title == "Tenka")
+            |command| matches!(command, egui::ViewportCommand::Title(title) if title == app_title(false))
         ));
 
         check_toolbar(&render(Vec::new()), ToolsPosition::Right);
@@ -1931,7 +1964,7 @@ mod tests {
         }]);
         let about = render(Vec::new());
         assert!(text_position(&about, "Repository").is_some());
-        assert!(text_position(&about, "TENKA").is_some());
+        assert!(text_position(&about, app_title(true)).is_some());
     }
 
     #[test]

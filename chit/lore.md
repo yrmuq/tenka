@@ -4,6 +4,10 @@
 
 ## Required Behavior
 
+- Default to the development identity even for local release-mode builds. Only stable packaging may enable the stable channel, so test runs cannot alter installed settings.
+- Keep the literal lowercase suffix ` dev` even with uppercase titles. The two launchers must remain distinguishable.
+- Keep comparison captions aligned with resized columns. Vertical image proportions do not change caption heights, so file names remain legible.
+
 - Keep the user's chosen output format throughout automatic conversion.
 - Keep input dimensions in the desktop conversion window while automatic resolution reduction is hidden.
 - Keep original files in the desktop app and delete them through the file conversion API only when explicitly requested and after successfully saving the output.
@@ -30,4 +34,4 @@
 
 ## External Compatibility Constraints
 
-- Keep the existing Flatpak signing key and application ID with the Pages root remote URL (`https://yrmuq.github.io/tenka/` matching shared `release / pages`).
+- Keep the existing stable Flatpak signing key and application ID with the Pages root remote URL (`https://yrmuq.github.io/tenka/` matching shared `release / pages`).

@@ -6,8 +6,12 @@ channel=${2:?channel required}
 case "$arch" in x86_64) ;; *) exit 1 ;; esac
 case "$channel" in stable|test) ;; *) exit 1 ;; esac
 
-id=io.github.yrmuq.tenka
-manifest=".github/flatpak/$id.yml"
+CHANNEL=$channel
+. packaging/channel.sh
+manifest=$(mktemp .github/flatpak/tenka.XXXXXX.yml)
+trap 'rm -f "$manifest"' EXIT
+sed -e "s/^app-id:.*/app-id: $id/" -e "s/CHANNEL_BUILD/$channel/" \
+    ".github/flatpak/$stable_id.yml" > "$manifest"
 if [ -n "${FREEDESKTOP_RUNTIME:-}" ]; then
     sed -i "s/^runtime-version: '[0-9][0-9]*\.[0-9][0-9]*'/runtime-version: '$FREEDESKTOP_RUNTIME'/" "$manifest"
 fi
@@ -22,11 +26,6 @@ flatpak update --user --noninteractive \
     "org.freedesktop.Platform//$runtime" "org.freedesktop.Sdk//$runtime" \
     "org.freedesktop.Sdk.Extension.rust-stable//$runtime"
 
-version=$(cat VERSION)
-metadata=".github/flatpak/$id.metainfo.xml"
-if ! grep -Fq "<release version=\"$version\"" "$metadata"; then
-    sed -i "/<releases>/a\    <release version=\"$version\" date=\"$(date -u +%F)\"/>" "$metadata"
-fi
 mkdir -p .cargo dist
 cargo vendor --locked --versioned-dirs vendor > .cargo/config.toml
 state="$RUNNER_TEMP/tenka-flatpak"

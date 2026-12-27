@@ -75,7 +75,7 @@ fn check() -> Result<ReleaseStatus, Failure> {
             label: 161,
             detail: error.to_string(),
         })?;
-    let current = Version::parse(env!("CARGO_PKG_VERSION")).map_err(|error| Failure {
+    let current = Version::parse(crate::app_version()).map_err(|error| Failure {
         label: 175,
         detail: error.to_string(),
     })?;
@@ -95,11 +95,13 @@ fn compare_release(release: Release, current: &Version) -> Result<ReleaseStatus,
             detail: tag,
         });
     }
-    Ok(if latest.cmp_precedence(current).is_gt() {
-        ReleaseStatus::Available(tag)
-    } else {
-        ReleaseStatus::Current
-    })
+    Ok(
+        if current.pre.is_empty() && latest.cmp_precedence(current).is_gt() {
+            ReleaseStatus::Available(tag)
+        } else {
+            ReleaseStatus::Current
+        },
+    )
 }
 
 #[cfg(test)]
@@ -108,6 +110,16 @@ mod tests {
 
     #[test]
     fn only_newer_stable_releases_are_offered() {
+        let dev = Version::parse("0.2.0-dev.1").unwrap();
+        let release = Release {
+            tag_name: "v0.2.0".into(),
+            draft: false,
+            prerelease: false,
+        };
+        assert!(matches!(
+            compare_release(release, &dev),
+            Ok(ReleaseStatus::Current)
+        ));
         let current = Version::new(0, 2, 0);
         let compare = |tag: &str, draft, prerelease| {
             compare_release(
