@@ -7,7 +7,6 @@
 - Default to the development identity even for local release-mode builds. Only stable packaging may enable the stable channel, so test runs cannot alter installed settings.
 - Keep the literal lowercase suffix ` dev` even with uppercase titles. The two launchers must remain distinguishable.
 - Keep comparison captions aligned with resized columns. Vertical image proportions do not change caption heights, so file names remain legible.
-
 - Keep the user's chosen output format throughout automatic conversion.
 - Keep input dimensions in the desktop conversion window while automatic resolution reduction is hidden.
 - Keep original files in the desktop app and delete them through the file conversion API only when explicitly requested and after successfully saving the output.
@@ -26,12 +25,12 @@
 
 ## Compatibility Workarounds
 
-- Apply the main window resize constraints after creation, since Winit 0.30's fallback Wayland decorations are created after the startup size hints.
+- Apply resize constraints after creation until Winit applies startup size hints to its fallback Wayland decorations. Winit 0.30 creates them too late.
 - Keep the packaged desktop ID and Wayland window IDs identical so the compositor can look up the icon while Winit lacks support for setting a native Wayland window icon.
-- Remove owned Wayland AppImage `.desktop` shadow entries when an installed launcher is present or when running outside AppImage.
-- Keep `--window` accepted as a main-window launch flag because shared desktop smoke checks invoke the binary with it.
+- Remove only the current channel’s Wayland AppImage shadow launcher when an installed launcher is present or when running outside AppImage. A stale entry can hide the installed launcher.
+- Keep `--window` accepted as a main-window launch flag while shared desktop checks invoke the binary with it.
 - Keep `shared-ci` excluded from the Flatpak source manifest so shared workflow checkouts are not copied into Flatpak builds.
 
 ## External Compatibility Constraints
 
-- Keep the existing stable Flatpak signing key and application ID with the Pages root remote URL (`https://yrmuq.github.io/tenka/` matching shared `release / pages`).
+- Preserve the stable Flatpak signing key, application ID and Pages remote (`https://yrmuq.github.io/tenka/`) so installed copies can update in place. Keep the development ID independent and persistent so replacing a test bundle preserves only its own settings.
