@@ -54,7 +54,7 @@ jobs:
           digest-mismatch: error
           path: dist
       - run: |
-          sh shared-ci/desktop/install.sh xvfb xauth x11-utils imagemagick fonts-dejavu-core
+          sh shared-ci/desktop/install.sh xvfb xauth x11-utils x11-apps imagemagick fonts-dejavu-core
           dbus-run-session -- xvfb-run -a bash packaging/tests/screenshots.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
