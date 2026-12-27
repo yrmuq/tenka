@@ -279,7 +279,6 @@ impl Comparison {
         let regions = cells
             .iter()
             .copied()
-            .into_iter()
             .map(|cell| if self.split { cell } else { cell.shrink(1.0) })
             .collect::<Vec<_>>();
 

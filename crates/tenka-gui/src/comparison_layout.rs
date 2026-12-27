@@ -17,10 +17,9 @@ fn boundaries(count: usize, length: f32, saved: &[f32]) -> Vec<f32> {
             .filter(|v| v.is_finite())
             .unwrap_or(index as f32 / count as f32)
             * length;
-        result.push(desired.clamp(
-            result[index - 1] + minimum,
-            length - minimum * (count - index) as f32,
-        ));
+        let last = length - minimum * (count - index) as f32;
+        let first = (result[index - 1] + minimum).min(last);
+        result.push(desired.clamp(first, last));
     }
     result.push(length);
     result
@@ -138,6 +137,57 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn narrow_windows_allow_fractional_minimums() {
+        for count in 2..40 {
+            for width in 1..900 {
+                let cuts = boundaries(count, width as f32, &[1.0; 40]);
+                assert!(cuts.windows(2).all(|p| p[0] < p[1]));
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_each_axis_changes_only_its_neighbors() {
+        use egui::{Context, Event, RawInput, Theme};
+        for theme in [Theme::Light, Theme::Dark] {
+            for (start, delta) in [
+                (pos2(300.0, 100.0), vec2(45.0, 0.0)),
+                (pos2(150.0, 200.0), vec2(0.0, 30.0)),
+            ] {
+                let mut layout = Layout::default();
+                let ctx = Context::default();
+                ctx.set_theme(theme);
+                let area = Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 400.0));
+                let mut frame = |events| {
+                    crate::tests::render_ui(
+                        &ctx,
+                        RawInput {
+                            screen_rect: Some(area),
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let cells = layout.cells(area, 4, false);
+                            for (i, &cell) in cells.iter().enumerate() {
+                                ui.interact(cell, ui.scope_id().with(i), Sense::drag());
+                            }
+                            layout.handles(ui, area, &cells);
+                        },
+                    );
+                };
+                frame(vec![]);
+                let mut press = crate::tests::click(start);
+                press.pop();
+                frame(press);
+                frame(vec![Event::PointerMoved(start + delta)]);
+                let cells = layout.cells(area, 4, false);
+                assert_eq!(cells[0].size(), vec2(300.0, 200.0) + delta);
+                assert_eq!(cells[3].max, area.max);
+            }
+        }
+    }
+
     #[test]
     fn proportions_survive_resize_and_invalid_cuts_cannot_collapse_cells() {
         let mut layout = Layout::default();
