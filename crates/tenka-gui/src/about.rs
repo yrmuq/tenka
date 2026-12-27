@@ -166,7 +166,7 @@ impl About {
             };
             let title_left = table_left + upstream;
             let mut title_font = egui::TextStyle::Heading.resolve(ui.style());
-            title_font.size *= 2.0;
+            title_font.size *= if crate::STABLE { 2.0 } else { 1.45 };
             let title = ui.painter().layout_no_wrap(
                 crate::app_title(window.uppercase_title()).into(),
                 title_font,
@@ -191,7 +191,14 @@ impl About {
                     });
                     let check = ui.horizontal_wrapped(|ui| {
                         ui.label(catalog.text(156));
-                        ui.label(env!("CARGO_PKG_VERSION"));
+                        ui.label(crate::app_version());
+                        if !crate::STABLE {
+                            ui.hyperlink_to(
+                                catalog.text(246),
+                                concat!(env!("CARGO_PKG_REPOSITORY"), "/releases"),
+                            );
+                            return false;
+                        }
                         ui.add_enabled(!checking, egui::Button::new(catalog.text(157)))
                             .clicked()
                     });
@@ -479,7 +486,7 @@ mod tests {
         let logo_anchor = logo.min + about.logo.as_ref().unwrap().anchor;
         assert!((logo_anchor.x - table_border.left() - COLUMN_SPACING * 0.5).abs() <= 1.0);
         assert!((logo_anchor.x - text_rect(catalog.text(166)).left()).abs() <= 1.0);
-        let title = text_rect("Tenka");
+        let title = text_rect(crate::app_title(false));
         assert!((title.left() - text_rect(catalog.text(167)).left()).abs() <= 1.0);
         let license = text_rect("License");
         assert!((license.center().y - logo_anchor.y).abs() <= 1.0);

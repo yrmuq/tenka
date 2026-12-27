@@ -2,8 +2,9 @@
 set -eu
 
 channel=${1:?Flatpak channel required}
-id=io.github.yrmuq.tenka
-manifest=".github/flatpak/$id.yml"
+CHANNEL=$channel
+. packaging/channel.sh
+manifest=".github/flatpak/$stable_id.yml"
 sh shared-ci/desktop/install.sh dbus-daemon weston xvfb xauth x11-utils
 
 work=$(mktemp -d)

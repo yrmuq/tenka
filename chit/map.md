@@ -7,24 +7,25 @@
 - `crates/tenka-core/src/metadata.rs` reads metadata and embeds normalized EXIF and XMP in JPEG XL and WebP candidates before size selection.
 - `crates/tenka-core/src/runner.rs` checks cancellation between libjxl parallel batches.
 - `crates/tenka-core/src/jxl_header.rs` validates JPEG XL dimensions, bit depth, and animation before decoding files for comparison.
-- `crates/tenka-gui/src/main.rs` implements the conversion window and routes batch work through a background worker.
+- `crates/tenka-gui/src/main.rs` selects the channel identity, restores the queue column split, implements the conversion window and routes batch work through a background worker.
 - `crates/tenka-gui/src/cli.rs` runs headless file and folder conversions and writes JSON progress and reports.
 - `crates/tenka-gui/src/about.rs` renders About, reads attribution rows from the README, and opens the hidden window settings from the logo.
 - `crates/tenka-gui/src/window_size.rs` renders the Secret menu and manages and persists its window size, title, and toolbar layout settings.
 - `crates/tenka-gui/src/image_info.rs` loads image and filesystem metadata, shows the details dialog, and opens the previewed file in its default viewer.
-- `crates/tenka-gui/src/updates.rs` checks GitHub for a newer stable release when requested from About.
+- `crates/tenka-gui/src/updates.rs` checks GitHub for a newer stable release when requested from About in stable builds. Development builds open GitHub Releases from About.
 - `crates/tenka-gui/src/jobs.rs` bridges the desktop interface to the library, scans imported folders, probes queued file sizes and dimensions, and handles file saving and desktop opening requests.
 - `crates/tenka-gui/src/estimate.rs` estimates remaining batch time from input byte sizes, pixel counts, and recent conversion timings.
 - `crates/tenka-gui/src/summary.rs` accumulates conversion counts, saved output sizes, and active time across pause and resume.
+- `crates/tenka-gui/src/comparison_layout.rs` stores divider positions per image count and bounds dragging for the comparison grid.
 - `crates/tenka-gui/src/comparison.rs` runs the comparison window and synchronizes zoom and pan between full-resolution images.
 - `crates/tenka-gui/src/language.rs` loads the English and Russian catalogs from `languages/`.
 - `crates/tenka-gui/src/theme.rs` applies app colors and follows system appearance through the Linux settings portal for both windows.
 - `crates/tenka-gui/src/window_icon.rs` provides desktop icon metadata for standalone AppImages on Wayland and cleans up stale shadow launchers when an installed launcher exists.
 - `crates/tenka-gui/src/icons.rs` draws the language, appearance, and comparison buttons.
 - `crates/tenka-gui/src/file_drop.rs` reads dropped file paths from egui for both windows.
-- `packaging/io.github.yrmuq.tenka.desktop` defines the Linux desktop entry used by both package formats.
+- `packaging/io.github.yrmuq.tenka.desktop` is the stable template. `packaging/channel.sh` selects the app identity and generates launchers and Flatpak metadata.
 - `packaging/check.sh`, `packaging/collect-notices.py`, `packaging/appimage/`, `packaging/flatpak/`, and `packaging/tests/gear-lever.sh` run workspace checks, build and verify the x86_64 AppImage and Flatpak packages, and test Gear Lever updates.
-- `.github/project.yml` declares Tenka's desktop profile, package commands, Flatpak signing metadata, and version files for shared `yrmuq/.github` workflows.
+- `.github/project.yml` declares Tenka's desktop profile, numbered dev builds, separate dev identity, package commands, Flatpak signing metadata, and version files for shared `yrmuq/.github` workflows.
 - `.github/flatpak/` defines the Flatpak manifest, AppStream metadata, and public signing key.
-- `.github/workflows/` calls shared `yrmuq/.github` workflows for PR checks, infrastructure lint, development drafts, releases, recovery, main-to-dev sync, Trivy/SARIF, package verification, and reserved version checks.
+- `.github/workflows/` calls shared `yrmuq/.github` workflows for PR checks, infrastructure lint, development drafts, releases, recovery, main-to-dev sync, Trivy/SARIF, package verification, and reserved version checks. The manual dev workflow uses `packaging/tests/screenshots.sh` to capture both themes from a verified AppImage.
 - `renovate.json` extends the shared `yrmuq/.github` Renovate preset targeting `main`.

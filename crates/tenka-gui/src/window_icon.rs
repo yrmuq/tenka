@@ -6,7 +6,11 @@ use std::{
 
 use crate::{APP_ICON, APP_ID};
 
-const DESKTOP_FILE: &str = "io.github.yrmuq.tenka.desktop";
+const DESKTOP_FILE: &str = if crate::STABLE {
+    "io.github.yrmuq.tenka.desktop"
+} else {
+    "io.github.yrmuq.tenka.Dev.desktop"
+};
 const OWNER_MARKER: &str = "X-Tenka-WindowIcon=true";
 
 pub(crate) fn register_appimage_icon() {
@@ -94,7 +98,8 @@ fn register_icon(data: &Path, system_dirs: impl IntoIterator<Item = PathBuf>) ->
         let mut entry = tempfile::NamedTempFile::new_in(&applications)?;
         writeln!(
             entry,
-            "[Desktop Entry]\nType=Application\nName=Tenka\nExec=tenka\n{expected_line}\nNoDisplay=true\n{OWNER_MARKER}"
+            "[Desktop Entry]\nType=Application\nName={}\nExec=tenka\n{expected_line}\nNoDisplay=true\n{OWNER_MARKER}",
+            crate::app_title(false)
         )?;
         entry.persist(&desktop)?;
     }
@@ -115,6 +120,8 @@ mod tests {
 
         register_icon(&data, []).unwrap();
         let metadata = fs::read_to_string(&desktop).unwrap();
+        assert_eq!(DESKTOP_FILE, format!("{APP_ID}.desktop"));
+        assert!(metadata.contains(&format!("Name={}\n", crate::app_title(false))));
         assert!(metadata.contains("NoDisplay=true"));
         assert!(metadata.contains(&format!("Icon={}", icon.display())));
         assert_eq!(fs::read(&icon).unwrap(), APP_ICON);

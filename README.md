@@ -14,15 +14,13 @@
 
 Tenka is a Linux desktop image converter for JPEG XL and WebP. It uses an egui interface on Wayland and X11 and a separate Rust library to choose compression settings based on file size and visual similarity.
 
-<p align="center">
-  <img src="assets/screenshot.webp" alt="screenshot" width="59%">
-</p>
+<table align="center"><tr><td align="center"><img src="assets/screenshot-dark.webp" alt="Dark Theme"><br>Dark Theme</td><td align="center"><img src="assets/screenshot-light.webp" alt="Light Theme"><br>Light Theme</td></tr></table>
 
 ---
 
 ## Features
 
-- Batch conversion of still 8-bit JPEG, PNG, and WebP images up to 36 megapixels. JPEG-to-JPEG XL conversion supports up to 80 megapixels. Each side is limited to 16,383 pixels and each input to 128 MiB. Multi-picture JPEG (MPO/MPF) and incomplete JPEG streams are rejected.
+- Local batch conversion of still 8-bit JPEG, PNG, and WebP images up to 36 megapixels. JPEG-to-JPEG XL conversion supports up to 80 megapixels. Each side is limited to 16,383 pixels and each input to 128 MiB. Multi-picture JPEG (MPO/MPF) and incomplete JPEG streams are rejected.
 - Best, Balance, and Cheap compression modes. Conversion preserves image dimensions.
 - Folder imports preserve the folder name and relative directory structure in the output directory.
 - Full-resolution comparison with linked zoom and pan for JPEG, PNG, WebP, and JPEG XL images up to 36 megapixels.
@@ -48,14 +46,15 @@ Tenka is a Linux desktop image converter for JPEG XL and WebP. It uses an egui i
 | Select the red **!** in the footer | View conversion errors. Select an error to jump to its queue row, or select the share icon to copy all errors. |
 | Select the red cross on a row | Remove that entry from the conversion queue. |
 | Select the split circle on a completed row | Compare the original on the left with the converted image on the right. |
-| Drag the divider between **File** and **Output** | Resize both columns. |
+| Drag the divider between **File** and **Output** | Resize both columns. Tenka remembers the divider position after restart. |
 | Select a folder icon in **File** or **Output** | Open the containing folder with the original or converted file selected. The **Output** size context menu also reveals the converted file. |
 | Select the information icon in **File** or **Output** | View the preview and file properties. Expand **EXIF data** to inspect the tags. |
 | Double-click an image preview in its details | Open the file in the default image viewer. |
 | Select **Tools → Compare** | Drop files into the comparison window or select **+**. Press **Mode** to switch between a shared split view and separate side-by-side images. The window limits loaded textures to 512 MiB. Use **Clear** to release them. Scroll to zoom at the pointer and drag with the left mouse button to pan together. |
+| Drag a border between images | Resize the comparison panes in either mode. Tenka remembers the proportions for each image count. |
 | Select the globe | Cycle through System, English, and Russian. |
 | Select the T-shirt | Cycle through system appearance, light, and dark. The shirt shows an **A** in system mode. |
-| Select the information icon in the header | Open About to see the installed version, project links, and components. **Check for updates** checks for a newer stable release on GitHub. |
+| Select the information icon in the header | Open About to see the installed version, project links, and components. In Tenka, **Check for updates** looks for a newer stable release. In Tenka dev, **Dev builds** opens GitHub Releases. Viewing drafts requires repository write access. |
 
 On Wayland, use **+** to import images and folders.
 
@@ -85,7 +84,9 @@ The footer estimates the time remaining from the latest ten completed files, usi
 
 ### Release Scheme
 
-Feature releases use `X.Y.0`. Weekly automated dependency and security patch releases use `X.Y.Z`, where `Z > 0`. See the [latest stable release](https://github.com/yrmuq/tenka/releases/latest) or [all releases](https://github.com/yrmuq/tenka/releases).
+Manual releases increment the major version for breaking changes, the minor version for new features, or the patch version for fixes alone. On Fridays at 17:00 UTC, eligible dependency and security fixes can trigger an automatic patch release. See the [latest stable release](https://github.com/yrmuq/tenka/releases/latest) or [all releases](https://github.com/yrmuq/tenka/releases).
+
+**Tenka dev** uses the latest stable version plus a build number such as `0.8.1-dev.1`. Its x86_64 AppImage and optional Flatpak install alongside Tenka with separate launchers and settings. Replace the test package to update it. Both applications can access the same image files.
 
 ### AppImage
 
@@ -95,7 +96,7 @@ Download the x86_64 `.AppImage` from the [latest stable release](https://github.
 
 ### Flatpak
 
-Open `Tenka.flatpakref` from [GitHub Releases](https://github.com/yrmuq/tenka/releases/latest) to install from the signed Tenka repository on GitHub Pages. The runtime comes from Flathub. Use `flatpak update` or a software manager such as [Warehouse](https://flathub.org/apps/io.github.flattool.Warehouse) to manage updates.
+Open [`Tenka.flatpakref`](https://github.com/yrmuq/tenka/releases/latest/download/Tenka.flatpakref) from [GitHub Releases](https://github.com/yrmuq/tenka/releases/latest) to install from the signed Tenka repository on GitHub Pages. The runtime comes from Flathub. Use `flatpak update` or a software manager such as [Warehouse](https://flathub.org/apps/io.github.flattool.Warehouse) to manage updates.
 
 `Tenka-x86_64.flatpak` is a standalone bundle for local installation with `flatpak install --bundle Tenka-x86_64.flatpak`. Install the required runtime from Flathub first if it is missing. Use `Tenka.flatpakref` to subscribe to updates.
 

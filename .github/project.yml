@@ -1,15 +1,17 @@
 profile: desktop
+version_status: true
 name: Tenka
 id: io.github.yrmuq.tenka
 ecosystem: cargo
 architectures: [x86_64]
 formats: [appimage, flatpak]
-versions: [VERSION, Cargo.toml, Cargo.lock]
+versions: [VERSION, Cargo.toml, Cargo.lock, .github/flatpak/io.github.yrmuq.tenka.metainfo.xml]
 inputs:
   - Cargo.toml
   - Cargo.lock
   - crates/tenka-core/Cargo.toml
   - crates/tenka-gui/Cargo.toml
+  - packaging/channel.sh
   - packaging/check.sh
   - packaging/collect-notices.py
   - packaging/io.github.yrmuq.tenka.desktop
@@ -30,6 +32,8 @@ commands:
   gear: sh packaging/tests/gear-lever.sh
 desktop:
   title: Tenka
+  numbered_dev: true
+  dev_id: io.github.yrmuq.tenka.Dev
   manifest: .github/flatpak/io.github.yrmuq.tenka.yml
   remote: tenka
   key: tenka.gpg
