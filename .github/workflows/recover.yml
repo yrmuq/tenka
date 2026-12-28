@@ -6,7 +6,7 @@ on:
       reservation:
         type: string
         required: true
-        description: Unpublished draft ID to cancel
+        description: Unpublished draft ID, or 0 for an interrupted reservation with only a tag
       commit:
         type: string
         required: true

@@ -1,10 +1,20 @@
 use eframe::egui::{self, Rect, Sense, Ui, pos2, vec2};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+const LAYOUT_FILE: &str = "comparison-layouts.json";
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Layout {
     // Each image count has its own row heights and one set of column widths per row.
     grids: BTreeMap<usize, Vec<Vec<f32>>>,
+    #[serde(skip)]
+    changed: BTreeSet<usize>,
+    #[serde(skip)]
+    import_legacy: bool,
 }
 
 fn boundaries(count: usize, length: f32, saved: &[f32]) -> Vec<f32> {
@@ -26,17 +36,67 @@ fn boundaries(count: usize, length: f32, saved: &[f32]) -> Vec<f32> {
 }
 
 impl Layout {
-    pub(super) fn load(storage: Option<&dyn eframe::Storage>) -> Self {
-        storage
-            .and_then(|s| s.get_string("comparison_layout"))
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_default()
+    fn directory() -> Option<PathBuf> {
+        eframe::storage_dir(&format!("{}.compare", crate::APP_ID))
     }
 
-    pub(super) fn save(&self, storage: &mut dyn eframe::Storage) {
-        if let Ok(json) = serde_json::to_string(self) {
-            storage.set_string("comparison_layout", json);
+    fn read(dir: &Path) -> io::Result<Option<Self>> {
+        match fs::read(dir.join(LAYOUT_FILE)) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
         }
+    }
+
+    pub(super) fn load(storage: Option<&dyn eframe::Storage>) -> io::Result<Self> {
+        let legacy = storage.and_then(|s| s.get_string("comparison_layout"));
+        Self::load_from(Self::directory().as_deref(), legacy.as_deref())
+    }
+
+    fn load_from(dir: Option<&Path>, legacy: Option<&str>) -> io::Result<Self> {
+        if let Some(dir) = dir
+            && let Some(saved) = Self::read(dir)?
+        {
+            return Ok(saved);
+        }
+        let Some(json) = legacy else {
+            return Ok(Self::default());
+        };
+        let mut layout: Self = serde_json::from_str(json)?;
+        layout.import_legacy = true;
+        Ok(layout)
+    }
+
+    pub(super) fn save(&mut self) -> io::Result<()> {
+        if let Some(dir) = Self::directory() {
+            self.save_to(&dir)?;
+        }
+        Ok(())
+    }
+
+    fn save_to(&mut self, dir: &Path) -> io::Result<()> {
+        if self.changed.is_empty() && !self.import_legacy {
+            return Ok(());
+        }
+        // eframe keeps a private snapshot per process. Merge under a stable lock before replacing the file.
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("comparison-layouts.lock"))?;
+        lock.lock()?;
+        let mut latest = Self::read(dir)?.unwrap_or_default();
+        for (&count, grid) in &self.grids {
+            if self.changed.contains(&count) || !latest.grids.contains_key(&count) {
+                latest.grids.insert(count, grid.clone());
+            }
+        }
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&mut file, &latest)?;
+        file.as_file().sync_all()?;
+        file.persist(dir.join(LAYOUT_FILE))?;
+        *self = latest;
+        Ok(())
     }
 
     pub(super) fn cells(&self, area: Rect, count: usize, captions: bool) -> Vec<Rect> {
@@ -126,6 +186,7 @@ impl Layout {
                     let high = cuts[index + 1] - minimum;
                     cuts[index] = (cuts[index] + delta).clamp(low, high.max(low));
                     grid[axis] = cuts[1..parts].iter().map(|value| value / length).collect();
+                    self.changed.insert(count);
                     ui.ctx().request_repaint();
                 }
             }
@@ -137,6 +198,53 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_windows_merge_changes_and_leave_unmodified_grids_alone() {
+        let legacy = r#"{"grids":{"2":[[],[0.5]],"4":[[0.55],[],[]]}}"#;
+        for reverse in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let load = || Layout::load_from(Some(dir), Some(legacy)).unwrap();
+            let mut first = load();
+            let mut second = load();
+            first.grids.insert(2, vec![vec![], vec![0.6]]);
+            first.changed.insert(2);
+            second.grids.insert(3, vec![vec![], vec![0.2, 0.7]]);
+            second.changed.insert(3);
+            if reverse {
+                second.save_to(dir).unwrap();
+                first.save_to(dir).unwrap();
+            } else {
+                first.save_to(dir).unwrap();
+                second.save_to(dir).unwrap();
+            }
+            let restarted = load();
+            assert_eq!(restarted.grids[&2][1], [0.6]);
+            assert_eq!(restarted.grids[&3][1], [0.2, 0.7]);
+            assert_eq!(restarted.grids[&4][0], [0.55]);
+            assert!(!restarted.import_legacy);
+            assert!(restarted.changed.is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_migration_is_retryable_and_does_not_overwrite_unreadable_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let legacy = r#"{"grids":{"2":[[],[0.4]]}}"#;
+        let mut layout = Layout::load_from(Some(dir), Some(legacy)).unwrap();
+        let path = dir.join(LAYOUT_FILE);
+        fs::write(&path, b"incomplete").unwrap();
+        assert!(layout.save_to(dir).is_err());
+        assert!(layout.import_legacy);
+        assert_eq!(fs::read(&path).unwrap(), b"incomplete");
+        fs::remove_file(&path).unwrap();
+        layout.save_to(dir).unwrap();
+        let restarted = Layout::load_from(Some(dir), None).unwrap();
+        assert_eq!(restarted.grids[&2][1], [0.4]);
+    }
+
     #[test]
     fn narrow_windows_allow_fractional_minimums() {
         for count in 2..40 {

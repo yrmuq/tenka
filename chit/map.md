@@ -4,7 +4,7 @@
 - `crates/tenka-core/src/files.rs` converts paths into a chosen output folder and shares bounded reads and collision-safe saving with the desktop app.
 - `crates/tenka-core/src/files/folders.rs` shares folder scanning and mirrored directory creation, and reports folder conversion progress and per-file results.
 - `crates/tenka-core/src/raster.rs` handles input validation, color and orientation normalization, resizing, and reference-scale SSIMULACRA2 scoring.
-- `crates/tenka-core/src/metadata.rs` reads metadata and embeds normalized EXIF and XMP in JPEG XL and WebP candidates before size selection.
+- `crates/tenka-core/src/metadata.rs` reads metadata and embeds normalized EXIF and XMP in JPEG XL and WebP candidates before size selection. The `metadata/jpeg.rs` scanner handles markers between scans, Photoshop resources and extended packet references and `metadata/xmp.rs` normalizes orientation in the original XML packet.
 - `crates/tenka-core/src/runner.rs` checks cancellation between libjxl parallel batches.
 - `crates/tenka-core/src/jxl_header.rs` validates JPEG XL dimensions, bit depth, and animation before decoding files for comparison.
 - `crates/tenka-gui/src/main.rs` selects the channel identity, restores the queue column split, implements the conversion window and routes batch work through a background worker.
@@ -13,10 +13,10 @@
 - `crates/tenka-gui/src/window_size.rs` renders the Secret menu and manages and persists its window size, title, and toolbar layout settings.
 - `crates/tenka-gui/src/image_info.rs` loads image and filesystem metadata, shows the details dialog, and opens the previewed file in its default viewer.
 - `crates/tenka-gui/src/updates.rs` checks GitHub for a newer stable release when requested from About in stable builds. Development builds open GitHub Releases from About.
-- `crates/tenka-gui/src/jobs.rs` bridges the desktop interface to the library, scans imported folders, probes queued file sizes and dimensions, and handles file saving and desktop opening requests.
+- `crates/tenka-gui/src/jobs.rs` bridges the desktop interface to the library, scans imported folders, probes queued file sizes and dimensions, and handles file saving and desktop opening requests. Its codec error mapping is shared with `cli.rs` and both use the IDs in `docs/errors.md`.
 - `crates/tenka-gui/src/estimate.rs` estimates remaining batch time from input byte sizes, pixel counts, and recent conversion timings.
 - `crates/tenka-gui/src/summary.rs` accumulates conversion counts, saved output sizes, and active time across pause and resume.
-- `crates/tenka-gui/src/comparison_layout.rs` stores divider positions per image count and bounds dragging for the comparison grid.
+- `crates/tenka-gui/src/comparison_layout.rs` stores divider positions per image count and bounds dragging for the comparison grid. Each channel merges updated grids under a lock in its separate comparison storage and imports existing layouts from eframe.
 - `crates/tenka-gui/src/comparison.rs` runs the comparison window and synchronizes zoom and pan between full-resolution images.
 - `crates/tenka-gui/src/language.rs` loads the English and Russian catalogs from `languages/`.
 - `crates/tenka-gui/src/theme.rs` applies app colors and follows system appearance through the Linux settings portal for both windows.
@@ -24,7 +24,7 @@
 - `crates/tenka-gui/src/icons.rs` draws the language, appearance, and comparison buttons.
 - `crates/tenka-gui/src/file_drop.rs` reads dropped file paths from egui for both windows.
 - `packaging/io.github.yrmuq.tenka.desktop` is the stable template. `packaging/channel.sh` selects the app identity and generates launchers and Flatpak metadata.
-- `packaging/check.sh`, `packaging/collect-notices.py`, `packaging/appimage/`, `packaging/flatpak/`, and `packaging/tests/gear-lever.sh` run workspace checks, build and verify the x86_64 AppImage and Flatpak packages, and test Gear Lever updates.
+- `packaging/check.sh`, `packaging/collect-notices.py`, `packaging/appimage/`, `packaging/flatpak/`, and `packaging/tests/gear-lever.sh` run workspace checks, build and verify the x86_64 AppImage and Flatpak packages, and test Gear Lever updates. The upgrade probe checks the channel-specific eframe settings file in an isolated data directory.
 - `.github/project.yml` declares Tenka's desktop profile, numbered dev builds, separate dev identity, package commands, Flatpak signing metadata, and version files for shared `yrmuq/.github` workflows.
 - `.github/flatpak/` defines the Flatpak manifest, AppStream metadata, and public signing key.
 - `.github/workflows/` calls shared `yrmuq/.github` workflows for PR checks, infrastructure lint, development drafts, releases, recovery, main-to-dev sync, Trivy/SARIF, package verification, and reserved version checks. The manual dev workflow uses `packaging/tests/screenshots.sh` to capture both themes from a verified AppImage.

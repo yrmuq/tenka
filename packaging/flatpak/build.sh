@@ -8,8 +8,14 @@ case "$channel" in stable|test) ;; *) exit 1 ;; esac
 
 CHANNEL=$channel
 . packaging/channel.sh
-manifest=$(mktemp .github/flatpak/tenka.XXXXXX.yml)
-trap 'rm -f "$manifest"' EXIT
+root=$PWD
+state=$(mktemp -d "${RUNNER_TEMP:?Missing RUNNER_TEMP}/tenka-flatpak.XXXXXXXX")
+trap 'rm -rf "$state"' EXIT
+mkdir -p "$state/src/.github" "$state/src/.cargo"
+cp -R Cargo.toml Cargo.lock README.md LICENSE VERSION crates assets languages packaging "$state/src/"
+cp -R .github/flatpak "$state/src/.github/"
+cd "$state/src"
+manifest=.github/flatpak/tenka.yml
 sed -e "s/^app-id:.*/app-id: $id/" -e "s/CHANNEL_BUILD/$channel/" \
     ".github/flatpak/$stable_id.yml" > "$manifest"
 if [ -n "${FREEDESKTOP_RUNTIME:-}" ]; then
@@ -26,11 +32,9 @@ flatpak update --user --noninteractive \
     "org.freedesktop.Platform//$runtime" "org.freedesktop.Sdk//$runtime" \
     "org.freedesktop.Sdk.Extension.rust-stable//$runtime"
 
-mkdir -p .cargo dist
 cargo vendor --locked --versioned-dirs vendor > .cargo/config.toml
-state="$RUNNER_TEMP/tenka-flatpak"
-mkdir -p "$state"
 flatpak-builder --user --arch="$arch" --disable-rofiles-fuse --force-clean --state-dir="$state/builder" \
     --repo="$state/repo" --default-branch="$channel" "$state/build" "$manifest"
-flatpak build-bundle "$state/repo" "dist/Tenka-$arch.flatpak" "$id" "$channel" --arch="$arch"
-rm -rf "$state/build"
+flatpak build-bundle "$state/repo" "$state/Tenka-$arch.flatpak" "$id" "$channel" --arch="$arch"
+mkdir -p "$root/dist"
+mv "$state/Tenka-$arch.flatpak" "$root/dist/"

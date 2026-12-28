@@ -49,7 +49,7 @@ pub enum Error {
     Format,
     #[error("Animated images are unsupported")]
     Animation,
-    #[error("Only 8-bit input is supported")]
+    #[error("Input must decode to 8 bits per channel")]
     BitDepth,
     #[error("The image exceeds the input limits")]
     Limits,
@@ -304,6 +304,7 @@ pub fn inspect_image(bytes: &[u8]) -> Result<ImageDetails> {
         preview: None,
         exif: Vec::new(),
     };
+    let mut raster_exif = None;
     let preview = if jxl {
         details.format = Some(OutputFormat::JpegXl.name().into());
         details.extensions = &["jxl"];
@@ -324,12 +325,16 @@ pub fn inspect_image(bytes: &[u8]) -> Result<ImageDetails> {
         details.dimensions = image::ImageReader::with_format(Cursor::new(bytes), format)
             .into_dimensions()
             .ok();
-        match raster::decode(bytes) {
-            Err(Error::Limits) if format == ImageFormat::Jpeg => {
-                raster::decode_large_jpeg(bytes).ok()
-            }
-            result => result.ok(),
-        }
+        Tags::read(bytes).ok().and_then(|tags| {
+            let max_pixels = if format == ImageFormat::Jpeg {
+                MAX_JPEG_XL_PIXELS
+            } else {
+                MAX_PIXELS
+            };
+            let image = raster::decode_with_tags(bytes, &tags, max_pixels).ok();
+            raster_exif = tags.exif;
+            image
+        })
     } else {
         None
     };
@@ -341,6 +346,8 @@ pub fn inspect_image(bytes: &[u8]) -> Result<ImageDetails> {
     let reader = exif::Reader::new();
     let metadata = if jxl {
         jxl_header::exif(bytes).and_then(|raw| reader.read_raw(raw).ok())
+    } else if let Some(raw) = raster_exif {
+        reader.read_raw(raw).ok()
     } else {
         reader.read_from_container(&mut Cursor::new(bytes)).ok()
     };
@@ -365,53 +372,63 @@ pub fn optimize_for_conversion(
     if bytes.len() as u64 > MAX_INPUT_BYTES {
         return Err(Error::Limits);
     }
-    let jpeg = image::guess_format(bytes).is_ok_and(|format| format == ImageFormat::Jpeg);
+    let tags = Tags::read(bytes)?;
+    let jpeg = matches!(image::guess_format(bytes), Ok(ImageFormat::Jpeg));
     let mut baseline = None;
     let (source, tags) = if jpeg && options.format == OutputFormat::JpegXl {
-        let dimensions = raster::reversible_jpeg_dimensions(bytes)?;
+        let dimensions = raster::reversible_jpeg_dimensions(bytes, tags.orientation())?;
         let large = raster::check_dimensions(dimensions.0, dimensions.1).is_err();
         let reversible = || encode_reversible_jpeg(bytes, dimensions, cancelled);
+        if tags.original_only {
+            // Unsupported packets may travel only inside an exactly restorable JPEG.
+            if tags.needs_pixel_rotation() {
+                return Err(Error::Metadata);
+            }
+            let output = jpeg_fallback(reversible())?.ok_or(Error::Metadata)?;
+            check_cancelled(Some(cancelled))?;
+            let (_, restored) = decoder_builder()
+                .build()?
+                .reconstruct(&output.bytes)
+                .map_err(|_| Error::Metadata)?;
+            if !matches!(restored, jpegxl_rs::decode::Data::Jpeg(data) if data == bytes) {
+                return Err(Error::Metadata);
+            }
+            check_cancelled(Some(cancelled))?;
+            return Ok((dimensions, Some(output)));
+        }
+        let needs_rotation = tags.needs_pixel_rotation();
         if large {
+            if needs_rotation {
+                return Err(Error::Metadata);
+            }
             let encoded = reversible();
             check_cancelled(Some(cancelled))?;
             if mode == OptimizationMode::Best {
                 return Ok((dimensions, Some(encoded?)));
             }
             baseline = jpeg_fallback(encoded)?;
-            match raster::decode_large_jpeg(bytes) {
-                Ok(image) => (Source(image), Tags::read(bytes)),
+            match raster::decode_with_tags(bytes, &tags, MAX_JPEG_XL_PIXELS) {
+                Ok(image) => (Source(image), tags.for_pixels()?),
                 Err(_) if baseline.is_some() => return Ok((dimensions, baseline)),
                 Err(error) => return Err(error),
             }
         } else {
-            let source = Source::decode(bytes)?;
+            let source = Source(raster::decode_with_tags(bytes, &tags, MAX_PIXELS)?);
             check_cancelled(Some(cancelled))?;
-            let tags = Tags::read(bytes);
-            baseline = match &tags {
-                Ok(tags) => Some(jpeg_baseline(&source, tags, bytes, mode, cancelled)?),
-                Err(_) => jpeg_fallback(reversible())?,
-            };
+            let tags = tags.for_pixels()?;
+            if needs_rotation {
+                validate_jpeg_scan(bytes)?;
+            } else {
+                baseline = Some(jpeg_baseline(&source, &tags, bytes, mode, cancelled)?);
+            }
             (source, tags)
         }
     } else {
-        let source = Source::decode(bytes)?;
+        let source = Source(raster::decode_with_tags(bytes, &tags, MAX_PIXELS)?);
         if jpeg {
-            // Some decoders fill missing coefficients when EOI arrives inside a scan.
-            // Parse the scan without encoding a JPEG XL candidate for WebP.
-            let mut parser = encoder_builder().build()?;
-            let mut session = parser.jpeg_session()?;
-            match session.add_jpeg_frame(bytes) {
-                Ok(()) | Err(jpegxl_rs::EncodeError::NotSupported) => {}
-                Err(jpegxl_rs::EncodeError::BadInput) => return Err(Error::InvalidJpeg),
-                Err(error) => return Err(Error::JxlTranscode(error)),
-            }
+            validate_jpeg_scan(bytes)?;
         }
-        (source, Tags::read(bytes))
-    };
-    let tags = match tags {
-        Ok(tags) => tags,
-        Err(_) if baseline.is_some() => return Ok((source.dimensions(), baseline)),
-        Err(error) => return Err(error),
+        (source, tags.for_pixels()?)
     };
     check_cancelled(Some(cancelled))?;
     let output = source.optimize_inner(
@@ -427,6 +444,17 @@ pub fn optimize_for_conversion(
     );
     check_cancelled(Some(cancelled))?;
     Ok((source.dimensions(), output?))
+}
+
+// Some decoders fill missing coefficients when EOI arrives inside a scan.
+fn validate_jpeg_scan(bytes: &[u8]) -> Result<()> {
+    let mut parser = encoder_builder().build()?;
+    let mut session = parser.jpeg_session()?;
+    match session.add_jpeg_frame(bytes) {
+        Ok(()) | Err(jpegxl_rs::EncodeError::NotSupported) => Ok(()),
+        Err(jpegxl_rs::EncodeError::BadInput) => Err(Error::InvalidJpeg),
+        Err(error) => Err(Error::JxlTranscode(error)),
+    }
 }
 
 fn jpeg_fallback(result: Result<Output>) -> Result<Option<Output>> {
@@ -531,6 +559,8 @@ pub fn prepare_image(
     }
 }
 
+/// Decoded display pixels. The encoded JPEG and all source metadata are discarded.
+/// Use [`crate::optimize_for_conversion`] or [`files::convert_file`] for file conversions.
 pub struct Source(RgbaImage);
 
 impl Source {
@@ -549,6 +579,7 @@ impl Source {
         Some((width, height))
     }
 
+    /// Decode to oriented sRGB pixels only. Retain the original bytes for file conversion.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() as u64 > MAX_INPUT_BYTES {
             return Err(Error::Limits);
@@ -590,6 +621,9 @@ impl Source {
         )
     }
 
+    /// Optimize pixels only. Use [`crate::optimize_for_conversion`] with the original
+    /// bytes to preserve metadata and enable reversible JPEG transcoding.
+    ///
     /// Prefer an output smaller than the source. For JPEG XL, fall back to the smallest
     /// tested output that meets the mode's quality checks. Cancellation is cooperative.
     pub fn optimize_for_conversion(

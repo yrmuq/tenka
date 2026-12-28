@@ -22,6 +22,9 @@ vendored = {
     "libwebp-sys": ["vendor"],
 }
 
+font_notices = {"Hack-Regular.txt", "OFL.txt", "UFL.txt", "egui-icons.txt", "emoji-icon-font-mit-license.txt"}
+missing_fonts = font_notices.copy()
+
 while queue:
     current = queue.pop()
     if current in visited:
@@ -39,15 +42,22 @@ for package in sorted((packages[id_] for id_ in visited), key=lambda p: (p["name
     root = Path(package["manifest_path"]).parent
     if package["source"] is None and not root.is_relative_to(Path(metadata["workspace_root"]) / "vendor"):
         continue
-    paths = (
+    paths = sorted(
         path
         for location in ["", *vendored.get(package["name"], [])]
         if (root / location).is_dir()
         for path in (root / location).iterdir()
-        if path.is_file() and path.name.upper().startswith(
+        if path.is_file() and (path.name in font_notices or path.name.upper().startswith(
             ("LICENSE", "LICENCE", "COPYING", "NOTICE", "PATENTS", "OFL", "UFL")
-        )
+        ))
     )
     print(f"## {package['name']} {package['version']} ({package['license']})\n")
-    for path in sorted(paths):
+    if not paths:
+        print("No separate notice text was found in the dependency archive.\n")
+    for path in paths:
+        if package["name"] == "epaint_default_fonts" and path.stat().st_size:
+            missing_fonts.discard(path.name)
         print(f"### {path.relative_to(root)}\n\n{path.read_text(errors='replace')}\n")
+
+if missing_fonts:
+    sys.exit(f"[E255] Missing bundled font notices: {sorted(missing_fonts)}")

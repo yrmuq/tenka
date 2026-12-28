@@ -9,10 +9,9 @@ use eframe::egui::{self, ColorImage, Context, TextureHandle, TextureOptions, Ui}
 use tenka_core::{ImageDetails, MAX_INPUT_BYTES};
 
 use crate::{
-    file_name, icons,
+    display_name, display_path, icons,
     jobs::{self, Failure},
     language::Catalog,
-    path_label,
 };
 
 struct FileDetails {
@@ -222,8 +221,8 @@ fn show_properties(
         .max_col_width(320.0)
         .show(ui, |ui| {
             ui.strong(catalog.text(185));
-            ui.add(egui::Label::new(file_name(path)).truncate())
-                .on_hover_text(path_label(path));
+            ui.add(egui::Label::new(display_name(ui, path)).truncate())
+                .on_hover_text(display_path(ui, path));
             ui.end_row();
             for (label, value) in [
                 (186, Some(size)),
@@ -290,11 +289,8 @@ fn file_date(date: SystemTime) -> Option<String> {
 }
 
 fn show_error(ui: &mut Ui, catalog: &Catalog, error: &Failure) {
-    ui.colored_label(
-        ui.visuals().error_fg_color,
-        format!("[E{}] {}", error.label, catalog.text(error.label)),
-    )
-    .on_hover_text(&error.detail);
+    ui.colored_label(ui.visuals().error_fg_color, error.summary(catalog))
+        .on_hover_text(error.description(catalog));
 }
 
 #[cfg(test)]

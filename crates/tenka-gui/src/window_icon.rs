@@ -18,9 +18,6 @@ pub(crate) fn register_appimage_icon() {
         cleanup_host_owned_desktop();
         return;
     }
-    if env::var_os("WAYLAND_DISPLAY").is_none() && env::var_os("WAYLAND_SOCKET").is_none() {
-        return;
-    }
     if let Some(data) = eframe::storage_dir(APP_ID) {
         let system_dirs = env::var_os("XDG_DATA_DIRS")
             .filter(|value| !value.is_empty())
@@ -30,7 +27,9 @@ pub(crate) fn register_appimage_icon() {
             dirs.push(data_home.join("flatpak/exports/share"));
         }
         dirs.push(PathBuf::from("/var/lib/flatpak/exports/share"));
-        let _ = register_icon(&data, dirs);
+        let wayland =
+            env::var_os("WAYLAND_DISPLAY").is_some() || env::var_os("WAYLAND_SOCKET").is_some();
+        let _ = register_icon(&data, dirs, wayland);
     }
 }
 
@@ -53,7 +52,11 @@ fn remove_owned_desktop(applications: &Path) {
     }
 }
 
-fn register_icon(data: &Path, system_dirs: impl IntoIterator<Item = PathBuf>) -> io::Result<()> {
+fn register_icon(
+    data: &Path,
+    system_dirs: impl IntoIterator<Item = PathBuf>,
+    wayland: bool,
+) -> io::Result<()> {
     let Some(data_home) = data.parent() else {
         return Ok(());
     };
@@ -72,6 +75,9 @@ fn register_icon(data: &Path, system_dirs: impl IntoIterator<Item = PathBuf>) ->
         if existing_text.is_some() {
             let _ = fs::remove_file(&desktop);
         }
+        return Ok(());
+    }
+    if !wayland {
         return Ok(());
     }
 
@@ -118,7 +124,9 @@ mod tests {
         let desktop = applications.join(DESKTOP_FILE);
         let icon = data.join("window-icon.png");
 
-        register_icon(&data, []).unwrap();
+        register_icon(&data, [], false).unwrap();
+        assert!(!desktop.exists());
+        register_icon(&data, [], true).unwrap();
         let metadata = fs::read_to_string(&desktop).unwrap();
         assert_eq!(DESKTOP_FILE, format!("{APP_ID}.desktop"));
         assert!(metadata.contains(&format!("Name={}\n", crate::app_title(false))));
@@ -127,7 +135,7 @@ mod tests {
         assert_eq!(fs::read(&icon).unwrap(), APP_ICON);
 
         fs::write(&icon, b"old icon").unwrap();
-        register_icon(&data, []).unwrap();
+        register_icon(&data, [], true).unwrap();
         assert_eq!(fs::read(&icon).unwrap(), APP_ICON);
 
         // Stale Icon= path in an owned entry is updated automatically.
@@ -136,7 +144,7 @@ mod tests {
             format!("[Desktop Entry]\nIcon=/stale/icon.png\nNoDisplay=true\n{OWNER_MARKER}\n"),
         )
         .unwrap();
-        register_icon(&data, []).unwrap();
+        register_icon(&data, [], true).unwrap();
         assert!(
             fs::read_to_string(&desktop)
                 .unwrap()
@@ -154,20 +162,20 @@ mod tests {
             "[Desktop Entry]\nName=Tenka\n",
         )
         .unwrap();
-        register_icon(&data, [installed_root.path().to_owned()]).unwrap();
+        register_icon(&data, [installed_root.path().to_owned()], false).unwrap();
         assert!(!desktop.exists());
 
         // Non-owned launchers are never touched or deleted.
         fs::create_dir_all(&applications).unwrap();
         fs::write(&desktop, "[Desktop Entry]\nIcon=custom\n").unwrap();
-        register_icon(&data, [installed_root.path().to_owned()]).unwrap();
+        register_icon(&data, [installed_root.path().to_owned()], false).unwrap();
         assert_eq!(
             fs::read_to_string(&desktop).unwrap(),
             "[Desktop Entry]\nIcon=custom\n"
         );
 
         let other_home = root.path().join("other");
-        register_icon(&other_home.join(APP_ID), [root.path().to_owned()]).unwrap();
+        register_icon(&other_home.join(APP_ID), [root.path().to_owned()], true).unwrap();
         assert!(!other_home.exists());
     }
 }

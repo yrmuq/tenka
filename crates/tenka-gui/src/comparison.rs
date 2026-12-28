@@ -11,12 +11,12 @@ use eframe::egui::{
 };
 
 use crate::{
-    ADD_IMAGES_SIZE, DROP_AREA_SIDE_MARGIN, add_images_button, app_title, empty_drop_area,
+    ADD_IMAGES_SIZE, DROP_AREA_SIDE_MARGIN, add_images_button, app_title, display_name,
+    display_path, empty_drop_area,
     file_drop::take_dropped_paths,
     file_name,
     jobs::{self, ComparisonPixels, Failure},
     language::Catalog,
-    path_label,
     theme::SystemTheme,
 };
 
@@ -109,6 +109,11 @@ pub fn run(
         Box::new(move |creation| {
             creation.egui_ctx.set_theme(theme);
             crate::theme::apply_light_text_contrast(&creation.egui_ctx);
+            let layout =
+                crate::comparison_layout::Layout::load(creation.storage).unwrap_or_else(|error| {
+                    eprintln!("[E254] {}\n{error}", catalog.text(254));
+                    Default::default()
+                });
             let mut comparison = Comparison {
                 catalog,
                 preferences: title_case.map(|_| listen_for_preferences(&creation.egui_ctx)),
@@ -121,7 +126,7 @@ pub fn run(
                 picker: None,
                 camera: Camera::default(),
                 split: true,
-                layout: crate::comparison_layout::Layout::load(creation.storage),
+                layout,
             };
             comparison.add(paths);
             Ok(Box::new(comparison))
@@ -331,15 +336,18 @@ impl Comparison {
                     );
                 }
                 EntryView::Failed(error) => {
-                    painter.text(
-                        region.center(),
-                        Align2::CENTER_CENTER,
-                        format!("[E{}] {}", error.label, self.catalog.text(error.label)),
+                    let color = ui.visuals().error_fg_color;
+                    let message = painter.layout(
+                        error.summary(&self.catalog),
                         FontId::proportional(14.0),
-                        ui.visuals().error_fg_color,
+                        color,
+                        (region.width() - 12.0).max(1.0),
                     );
+                    let position =
+                        Align2::CENTER_CENTER.align_size_within_rect(message.size(), region);
+                    painter.galley(position.min.max(region.min), message, color);
                     ui.interact(region, ui.scope_id().with(index), Sense::hover())
-                        .on_hover_text(&error.detail);
+                        .on_hover_text(error.description(&self.catalog));
                 }
             }
         }
@@ -386,10 +394,10 @@ impl Comparison {
                         {
                             ui.put(
                                 cell.shrink2(vec2(6.0, 0.0)),
-                                Label::new(RichText::new(file_name(&entry.path)).size(26.0))
+                                Label::new(RichText::new(display_name(ui, &entry.path)).size(26.0))
                                     .truncate(),
                             )
-                            .on_hover_text(path_label(&entry.path));
+                            .on_hover_text(display_path(ui, &entry.path));
                         }
                     });
             });
@@ -397,8 +405,15 @@ impl Comparison {
 }
 
 impl eframe::App for Comparison {
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        self.layout.save(storage);
+    fn persist_egui_memory(&self) -> bool {
+        // Keep the old comparison storage read-only while other windows may still use it.
+        false
+    }
+
+    fn save(&mut self, _: &mut dyn eframe::Storage) {
+        if let Err(error) = self.layout.save() {
+            eprintln!("[E253] {}\n{error}", self.catalog.text(253));
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
@@ -526,6 +541,64 @@ impl Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_comparison_wraps_errors_and_keeps_complete_hover_text() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 240.0));
+        for (locale, theme, scale) in [
+            ("ru", ThemePreference::Dark, 1.5),
+            ("en", ThemePreference::Light, 1.0),
+        ] {
+            let context = Context::default();
+            context.set_theme(theme);
+            context.set_pixels_per_point(scale);
+            let catalog = Catalog::new(locale);
+            let error = Failure {
+                label: 243,
+                detail: String::new(),
+            };
+            let summary = error.summary(&catalog);
+            assert_eq!(error.description(&catalog), summary);
+            let mut view = Comparison {
+                catalog,
+                theme,
+                preferences: None,
+                system_theme: SystemTheme::new(&context),
+                images: Vec::new(),
+                next: 0,
+                texture_bytes: 0,
+                loading: None,
+                picker: None,
+                camera: Camera::default(),
+                split: true,
+                layout: Default::default(),
+            };
+            view.add(["画像.jpg", "Фото.jpg", "图片.png"].map(PathBuf::from));
+            view.images[0].view = EntryView::Failed(error);
+            let frame = crate::tests::render_ui(
+                &context,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    view.show_captions(ui);
+                    egui::CentralPanel::default().show(ui, |ui| view.show_images(ui));
+                },
+            );
+            let message = frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == summary => Some((s.clip_rect, t)),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(message.1.galley.rows.len() > 1);
+            assert!(message.0.contains(message.1.pos));
+            assert!(message.1.galley.size().x <= message.0.width() + 1.0);
+        }
+    }
 
     #[test]
     fn comparison_preferences_apply_one_complete_update() {

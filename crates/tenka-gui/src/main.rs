@@ -35,7 +35,7 @@ use eframe::egui::{
 };
 use estimate::{Estimate, InputSize};
 use file_drop::take_dropped_paths;
-use jobs::{Conversion, Event, Failure, InputFile, InputProbe, ScannedInputs};
+use jobs::{Conversion, Event, Failure, InputFile, InputProbe, ScanRequest, ScannedInputs};
 use language::Catalog;
 use summary::Summary;
 use tenka_core::{OptimizationMode, Options, OutputFormat};
@@ -56,7 +56,8 @@ fn app_version() -> &'static str {
     if STABLE || !env!("CARGO_PKG_VERSION_PRE").is_empty() {
         env!("CARGO_PKG_VERSION")
     } else {
-        concat!(env!("CARGO_PKG_VERSION"), "-dev.1")
+        // Zero is reserved for unnumbered local builds. CI injects the draft version.
+        concat!(env!("CARGO_PKG_VERSION"), "-dev.0")
     }
 }
 const APP_ICON: &[u8] = include_bytes!("../../../assets/io.github.yrmuq.tenka.png");
@@ -141,8 +142,19 @@ fn run() -> eframe::Result {
 
 enum Status {
     Pending,
+    Excluded,
+    ScanFailed { root: PathBuf, error: Failure },
     Running,
     Done(Result<Option<Conversion>, Failure>),
+}
+
+impl Status {
+    fn failure(&self) -> Option<&Failure> {
+        match self {
+            Self::Done(Err(error)) | Self::ScanFailed { error, .. } => Some(error),
+            _ => None,
+        }
+    }
 }
 
 struct QueueEntry {
@@ -195,9 +207,11 @@ struct Tenka {
     queue: Vec<QueueEntry>,
     pending: usize,
     errors: usize,
+    excluded: usize,
     known: HashSet<PathBuf>,
+    removed: HashSet<PathBuf>,
     queue_jump: Option<usize>,
-    scan_requests: Sender<Vec<PathBuf>>,
+    scan_requests: Sender<ScanRequest>,
     scanned_inputs: Receiver<ScannedInputs>,
     scans_pending: usize,
     input_probes: Sender<Vec<InputProbe>>,
@@ -277,7 +291,9 @@ impl Tenka {
             queue: Vec::new(),
             pending: 0,
             errors: 0,
+            excluded: 0,
             known: HashSet::new(),
+            removed: HashSet::new(),
             queue_jump: None,
             scan_requests,
             scanned_inputs,
@@ -441,21 +457,36 @@ impl Tenka {
         self.errors = self
             .queue
             .iter()
-            .filter(|e| matches!(e.status, Status::Done(Err(_))))
+            .filter(|e| e.status.failure().is_some())
             .count();
-        self.known = self.queue.iter().map(|e| e.input.key.clone()).collect();
+        self.excluded = self
+            .queue
+            .iter()
+            .filter(|e| matches!(e.status, Status::Excluded))
+            .count();
+        self.known = self
+            .queue
+            .iter()
+            .filter(|e| !matches!(e.status, Status::ScanFailed { .. }))
+            .map(|e| e.input.key.clone())
+            .collect();
     }
 
     fn exclude_output(&mut self) {
-        if let Some(folder) = self.folder.as_deref() {
-            let before = self.queue.len();
-            self.queue.retain(|entry| {
-                !matches!(entry.status, Status::Pending) || !entry.input.is_nested_output(folder)
-            });
-            if before != self.queue.len() {
-                self.reindex();
+        for entry in &mut self.queue {
+            if matches!(entry.status, Status::Pending | Status::Excluded) {
+                entry.status = if self
+                    .folder
+                    .as_deref()
+                    .is_some_and(|path| entry.input.is_nested_output(path))
+                {
+                    Status::Excluded
+                } else {
+                    Status::Pending
+                };
             }
         }
+        self.reindex();
     }
 
     fn footer(&mut self, ui: &mut Ui) {
@@ -516,14 +547,12 @@ impl Tenka {
 
     fn conversion_errors(&mut self, ui: &mut Ui, area: Rect) {
         let open = std::mem::take(&mut self.open_batch_errors);
-        let errors =
-            self.queue
-                .iter()
-                .enumerate()
-                .filter_map(|(index, entry)| match &entry.status {
-                    Status::Done(Err(error)) => Some((index, entry.input.path.as_path(), error)),
-                    _ => None,
-                });
+        let errors = self.queue.iter().enumerate().filter_map(|(index, entry)| {
+            entry
+                .status
+                .failure()
+                .map(|error| (index, entry.input.path.as_path(), error))
+        });
         let count = self.errors;
         if count == 0 {
             return;
@@ -571,7 +600,7 @@ impl Tenka {
                     let text = errors
                         .iter()
                         .map(|(_, path, error)| {
-                            format!("{}\t{}", path_label(path), self.error_description(error))
+                            format!("{}\t{}", path_label(path), error.description(&self.catalog))
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
@@ -597,7 +626,7 @@ impl Tenka {
                         egui::WidgetInfo::labeled(
                             egui::Role::Button,
                             true,
-                            format!("{} · {}", file_name(path), self.error_summary(error)),
+                            format!("{} · {}", file_name(path), error.summary(&self.catalog)),
                         )
                     });
                     if response.hovered() || response.has_focus() {
@@ -612,8 +641,8 @@ impl Tenka {
                     let file = Rect::from_x_y_ranges(row.left()..=split, row.y_range());
                     let reason = Rect::from_x_y_ranges(split..=row.right(), row.y_range());
                     queue_cell(ui, file, |ui| {
-                        ui.add(egui::Label::new(file_name(path)).truncate())
-                            .on_hover_text(path_label(path));
+                        ui.add(egui::Label::new(display_name(ui, path)).truncate())
+                            .on_hover_text(display_path(ui, path));
                     });
                     queue_cell(ui, reason, |ui| self.show_error(ui, error));
                 }
@@ -636,13 +665,15 @@ impl Tenka {
         let destination = self
             .folder
             .as_deref()
-            .map(path_label)
+            .map(|path| display_path(ui, path))
             .unwrap_or_else(|| self.label(10).into());
         let picking = self.folder_picker.is_some();
         if ui
             .put(center.translate(-offset), |ui: &mut Ui| {
                 match &self.folder {
-                    Some(path) => icons::output_folder(ui, file_name(path), !busy && !picking),
+                    Some(path) => {
+                        icons::output_folder(ui, display_name(ui, path), !busy && !picking)
+                    }
                     None => ui.add_enabled(!busy && !picking, Button::new(self.label(9))),
                 }
             })
@@ -677,20 +708,10 @@ impl Tenka {
         {
             if let Some(worker) = &self.worker {
                 worker.cancelled.store(true, Ordering::Relaxed);
+            } else if retry {
+                self.retry_failures(ui.ctx());
             } else {
-                if retry {
-                    for entry in &mut self.queue {
-                        if matches!(entry.status, Status::Done(Err(_))) {
-                            entry.status = Status::Pending;
-                        }
-                    }
-                    self.reindex();
-                }
-                if self.folder.is_some() {
-                    self.start_conversion(ui.ctx());
-                } else {
-                    self.start_output_folder_picker(ui.ctx(), true);
-                }
+                self.convert_or_pick_folder(ui.ctx());
             }
         }
         let busy = self.worker.is_some();
@@ -708,6 +729,7 @@ impl Tenka {
             .clicked()
         {
             self.queue.clear();
+            self.removed.clear();
             self.reindex();
             self.queue_jump = None;
             self.batch_summary = Summary::default();
@@ -723,6 +745,9 @@ impl Tenka {
         }
         if let Some(error) = &self.comparison_failure {
             self.show_error(ui, error);
+        }
+        if self.excluded > 0 {
+            ui.weak(format!("{} · {}", self.label(265), self.excluded));
         }
         if self.queue.is_empty() {
             let hint = self.label(if self.scans_pending > 0 { 149 } else { 152 });
@@ -760,9 +785,10 @@ impl Tenka {
             ui.place(title_area, title);
             ui.add_space(section_gap);
             self.show_completion_totals(ui, summary, id.with("table_width"));
-            let open_errors = summary.errors > 0
+            // The totals count attempts. The error panel lists unresolved queue entries.
+            let open_errors = self.errors > 0
                 && ui
-                    .button(format!("{} · {}", self.label(124), summary.errors))
+                    .button(format!("{} · {}", self.label(124), self.errors))
                     .clicked();
             let open_folder = summary.folder().is_some_and(|_| {
                 ui.add_space(section_gap);
@@ -1085,9 +1111,12 @@ impl Tenka {
                             }
                             let [mut file, mut output, preview, delete] = column_rects(row);
                             let input_info = info_rect(file);
-                            if ui
-                                .put(input_info, |ui: &mut Ui| icons::about(ui, self.label(184)))
-                                .clicked()
+                            if !matches!(entry.status, Status::ScanFailed { .. })
+                                && ui
+                                    .put(input_info, |ui: &mut Ui| {
+                                        icons::about(ui, self.label(184))
+                                    })
+                                    .clicked()
                             {
                                 info_path = Some(entry.input.path.clone());
                             }
@@ -1097,11 +1126,12 @@ impl Tenka {
                             queue_cell(ui, file, |ui| {
                                 let show_name = |ui: &mut Ui| {
                                     ui.add(
-                                        egui::Label::new(file_name(&entry.input.path)).truncate(),
+                                        egui::Label::new(display_name(ui, &entry.input.path))
+                                            .truncate(),
                                     )
-                                    .on_hover_text(path_label(&entry.input.path));
+                                    .on_hover_text(display_path(ui, &entry.input.path));
                                 };
-                                if let Status::Done(Err(error)) = &entry.status {
+                                if let Some(error) = entry.status.failure() {
                                     ui.vertical(|ui| {
                                         show_name(ui);
                                         self.show_error(ui, error);
@@ -1216,9 +1246,7 @@ impl Tenka {
         }
         // The current batch addresses its entries by index. Only remove rows after it completes.
         if let Some(index) = remove {
-            self.queue.remove(index);
-            self.reindex();
-            self.finish_summary();
+            self.remove_entry(index);
             ui.ctx().request_repaint();
         }
         if let Some(paths) = compare {
@@ -1252,7 +1280,7 @@ impl Tenka {
                         .truncate()
                         .sense(egui::Sense::click()),
                     )
-                    .on_hover_text(path_label(&result.path))
+                    .on_hover_text(display_path(ui, &result.path))
                     .context_menu(|ui| {
                         if ui.button(self.label(70)).clicked() {
                             *reveal_path = Some(result.path.clone());
@@ -1266,6 +1294,10 @@ impl Tenka {
             }
             Status::Done(Ok(None)) => {
                 ui.weak("—").on_hover_text(self.label(107));
+            }
+            Status::Excluded => {
+                ui.add(egui::Label::new(self.label(266)).truncate())
+                    .on_hover_text(self.label(265));
             }
             _ => {
                 ui.weak("—");
@@ -1298,10 +1330,53 @@ impl Tenka {
         if paths.is_empty() {
             return;
         }
-        if self.scan_requests.send(paths).is_ok() {
+        self.request_scan(ScanRequest::Add(paths));
+    }
+
+    fn remove_entry(&mut self, index: usize) {
+        self.removed.insert(self.queue.remove(index).input.key);
+        self.reindex();
+        self.finish_summary();
+    }
+
+    fn request_scan(&mut self, request: ScanRequest) {
+        if self.scan_requests.send(request).is_ok() {
             self.scans_pending += 1;
         } else {
             self.input_scanner_stopped();
+        }
+    }
+
+    fn retry_failures(&mut self, context: &Context) {
+        let mut roots = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for entry in &mut self.queue {
+            match &entry.status {
+                Status::Done(Err(_)) => entry.status = Status::Pending,
+                Status::ScanFailed { root, .. } => {
+                    roots
+                        .entry(root.clone())
+                        .or_default()
+                        .push(entry.input.path.clone());
+                }
+                _ => {}
+            }
+        }
+        self.exclude_output();
+        if roots.is_empty() {
+            self.convert_or_pick_folder(context);
+        } else {
+            self.request_scan(ScanRequest::RetryFolders(roots));
+        }
+    }
+
+    fn convert_or_pick_folder(&mut self, context: &Context) {
+        if self.pending == 0 {
+            return;
+        }
+        if self.folder.is_some() {
+            self.start_conversion(context);
+        } else {
+            self.start_output_folder_picker(context, true);
         }
     }
 
@@ -1313,14 +1388,19 @@ impl Tenka {
         });
     }
 
-    fn poll_scans(&mut self) {
+    fn poll_scans(&mut self, context: &Context) {
         while self.scans_pending > 0 {
             match self.scanned_inputs.try_recv() {
                 Ok(scanned) => {
                     self.scans_pending -= 1;
-                    self.add_inputs(scanned.files);
-                    if let Some(failure) = scanned.failure {
-                        self.folder_failure = Some(failure);
+                    let retry = scanned.retry;
+                    self.apply_scan(scanned);
+                    if retry
+                        && self.scans_pending == 0
+                        && self.folder_picker.is_none()
+                        && self.add_dialog.is_none()
+                    {
+                        self.convert_or_pick_folder(context);
                     }
                     self.finish_summary();
                 }
@@ -1330,15 +1410,34 @@ impl Tenka {
         }
     }
 
+    fn apply_scan(&mut self, mut scanned: ScannedInputs) {
+        self.queue.retain(|entry| {
+            !matches!(&entry.status, Status::ScanFailed { root, .. } if scanned.roots.contains(root))
+        });
+        if scanned.retry {
+            scanned
+                .files
+                .retain(|file| !self.removed.contains(&file.key));
+        }
+        self.add_inputs(scanned.files);
+        self.queue
+            .extend(scanned.failures.into_iter().map(|failure| QueueEntry {
+                input: failure.input,
+                size: Arc::new(OnceLock::new()),
+                status: Status::ScanFailed {
+                    root: failure.root,
+                    error: failure.error,
+                },
+            }));
+        self.exclude_output();
+    }
+
     fn add_inputs(&mut self, files: impl IntoIterator<Item = InputFile>) {
         let entries: Vec<_> = files
             .into_iter()
             .filter(|input| {
-                !self
-                    .folder
-                    .as_deref()
-                    .is_some_and(|folder| input.is_nested_output(folder))
-                    && self.known.insert(input.key.clone())
+                self.removed.remove(&input.key);
+                self.known.insert(input.key.clone())
             })
             .map(|input| QueueEntry {
                 input,
@@ -1465,24 +1564,11 @@ impl Tenka {
     fn show_error(&self, ui: &mut Ui, error: &Failure) {
         ui.add(
             egui::Label::new(
-                RichText::new(self.error_summary(error)).color(ui.visuals().error_fg_color),
+                RichText::new(error.summary(&self.catalog)).color(ui.visuals().error_fg_color),
             )
             .truncate(),
         )
-        .on_hover_text(self.error_description(error));
-    }
-
-    fn error_summary(&self, error: &Failure) -> String {
-        format!("[E{}] {}", error.label, self.label(error.label))
-    }
-
-    fn error_description(&self, error: &Failure) -> String {
-        let summary = self.error_summary(error);
-        if error.detail.is_empty() {
-            summary
-        } else {
-            format!("{summary}\n{}", error.detail)
-        }
+        .on_hover_text(error.description(&self.catalog));
     }
 }
 
@@ -1496,7 +1582,7 @@ impl eframe::App for Tenka {
         if self.worker.is_none() {
             self.scan_paths(dropped);
         }
-        self.poll_scans();
+        self.poll_scans(context);
         self.poll_worker();
         self.poll_folder_requests();
         let previous_language = self.language.clone();
@@ -1648,6 +1734,33 @@ fn file_name(path: &Path) -> String {
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
+}
+
+fn display_name(ui: &Ui, path: &Path) -> String {
+    display_text(ui, file_name(path))
+}
+
+fn display_path(ui: &Ui, path: &Path) -> String {
+    display_text(ui, path_label(path))
+}
+
+fn display_text(ui: &Ui, text: String) -> String {
+    if text.is_ascii() {
+        return text;
+    }
+    // Keep distinct names identifiable even if the system has no font for a script.
+    ui.fonts_mut(|fonts| {
+        let font = egui::FontId::proportional(14.0);
+        let mut result = String::new();
+        for c in text.chars() {
+            if c.is_alphanumeric() && !fonts.has_glyph(&font, c) {
+                result.extend(c.escape_unicode());
+            } else {
+                result.push(c);
+            }
+        }
+        result
+    })
 }
 
 #[cfg(test)]
@@ -2383,6 +2496,145 @@ mod tests {
             let frame = render(Vec::new());
             assert!(text_position(&frame, label).is_some());
         }
+    }
+
+    #[test]
+    fn display_fallback_keeps_names_distinct_without_changing_copied_paths() {
+        let ctx = Context::default();
+        let paths = ["/Фото/東京.png", "/Фото/图片.png", "/Фото/写真.png"].map(Path::new);
+        render_ui(&ctx, RawInput::default(), |ui| {
+            let names = paths.map(|p| display_name(ui, p));
+            assert_ne!(names[0], names[1]);
+            assert_ne!(names[1], names[2]);
+            for (name, path) in names.iter().zip(paths) {
+                assert!(display_path(ui, path).ends_with(name));
+                assert!(
+                    ui.fonts_mut(|fonts| fonts.has_glyphs(&egui::FontId::proportional(14.0), name))
+                );
+            }
+            assert_eq!(path_label(paths[0]), "/Фото/東京.png");
+        });
+    }
+
+    #[test]
+    fn nested_destination_can_be_changed_both_before_and_after_import() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let nested = root.join("2024");
+        std::fs::create_dir(&nested).unwrap();
+        for name in ["2024/a.png", "2024/b.png", "other.png"] {
+            std::fs::write(root.join(name), []).unwrap();
+        }
+        for preselect in [true, false] {
+            let context = Context::default();
+            let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(context.clone()));
+            let (send, receive) = jobs::input_scanner(&context);
+            send.send(ScanRequest::Add(vec![root.to_owned()])).unwrap();
+            app.folder = preselect.then(|| nested.clone());
+            app.apply_scan(receive.recv_timeout(Duration::from_secs(3)).unwrap());
+            if !preselect {
+                assert_eq!(app.pending, 3);
+                app.folder = Some(nested.clone());
+                app.exclude_output();
+            }
+            assert_eq!((app.pending, app.excluded), (1, 2));
+            let index = app
+                .queue
+                .iter()
+                .position(|row| row.input.path.ends_with("a.png"))
+                .unwrap();
+            app.remove_entry(index);
+            app.folder = Some(root.with_file_name("outside"));
+            app.exclude_output();
+            assert_eq!((app.pending, app.excluded), (2, 0));
+            assert!(
+                app.queue
+                    .iter()
+                    .all(|row| !row.input.path.ends_with("a.png"))
+            );
+        }
+    }
+
+    #[test]
+    fn folder_failure_persists_through_completion_and_retries_only_the_failed_branch() {
+        let ctx = Context::default();
+        let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.catalog = Catalog::new("ru");
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let nested = root.join("Фото");
+        let input = root.join("a.png");
+        std::fs::write(&input, []).unwrap();
+        app.apply_scan(ScannedInputs {
+            files: vec![InputFile::from(input)],
+            roots: vec![root.into()],
+            failures: vec![jobs::ScanFailure {
+                input: InputFile::from(nested.clone()),
+                root: root.into(),
+                error: Failure {
+                    label: 235,
+                    detail: "details".into(),
+                },
+            }],
+            retry: false,
+        });
+        app.folder = Some(root.with_file_name("outside"));
+        app.exclude_output();
+        assert_eq!((app.pending, app.errors), (1, 1));
+        app.queue[0].status = Status::Done(Ok(None));
+        app.batch_summary.record(&Ok(None));
+        app.reindex();
+        app.finish_summary();
+        let mut render = || {
+            render_ui(&ctx, RawInput::default(), |ui| {
+                app.show_completion(ui.ctx())
+            })
+        };
+        render();
+        let frame = render();
+        assert!(text_position(&frame, &format!("{} · 1", app.label(124))).is_some());
+        app.completed_summary = None;
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("recovered.png"), []).unwrap();
+        std::fs::write(root.join("unrelated.png"), []).unwrap();
+        app.retry_failures(&ctx);
+        let scanned = app
+            .scanned_inputs
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert!(scanned.retry);
+        app.apply_scan(scanned);
+        assert_eq!((app.pending, app.errors), (1, 0));
+        assert_eq!(app.queue.len(), 2);
+        assert_eq!(app.queue[1].input.path, nested.join("recovered.png"));
+    }
+
+    #[test]
+    fn removing_failed_row_retains_attempt_count_without_empty_errors_button() {
+        let ctx = Context::default();
+        let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.add_inputs(["a.png", "b.png"].map(|name| InputFile::from(PathBuf::from(name))));
+        let failed = Err(Failure {
+            label: 59,
+            detail: String::new(),
+        });
+        app.batch_summary.record(&failed);
+        app.queue[0].status = Status::Done(failed);
+        app.remove_entry(0);
+        app.queue[0].status = Status::Done(Ok(None));
+        app.batch_summary.record(&Ok(None));
+        app.reindex();
+        app.finish_summary();
+        assert_eq!(app.completed_summary.as_ref().unwrap().attempted(), 2);
+        let mut render = || {
+            render_ui(&ctx, RawInput::default(), |ui| {
+                app.show_completion(ui.ctx())
+            })
+        };
+        render();
+        let frame = render();
+        assert!(text_position(&frame, app.label(135)).is_some());
+        assert!(text_position(&frame, &format!("{} · 1", app.label(124))).is_none());
     }
 
     #[test]

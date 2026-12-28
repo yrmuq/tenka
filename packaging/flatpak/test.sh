@@ -5,7 +5,7 @@ channel=${1:?Flatpak channel required}
 CHANNEL=$channel
 . packaging/channel.sh
 manifest=".github/flatpak/$stable_id.yml"
-sh shared-ci/desktop/install.sh dbus-daemon weston xvfb xauth x11-utils
+sh shared-ci/desktop/install.sh dbus-daemon weston xvfb xauth x11-utils labwc wlrctl
 
 work=$(mktemp -d)
 cleanup() {

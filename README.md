@@ -8,7 +8,7 @@
 ---
 
 > [!NOTE]
-> Tenka is under active development. Behavior may change, bugs may occur, and saved settings may become outdated. Use **Reset** in the **Secret menu** to restore window and toolbar defaults.
+> Tenka is under active development. Behavior may change, bugs may occur, and saved settings may become outdated. To restore window and toolbar defaults, open **About**, click the logo five times with less than two seconds between clicks and choose **Reset** in the **Secret menu**.
 
 ---
 
@@ -20,9 +20,9 @@ Tenka is a Linux desktop image converter for JPEG XL and WebP. It uses an egui i
 
 ## Features
 
-- Local batch conversion of still 8-bit JPEG, PNG, and WebP images up to 36 megapixels. JPEG-to-JPEG XL conversion supports up to 80 megapixels. Each side is limited to 16,383 pixels and each input to 128 MiB. Multi-picture JPEG (MPO/MPF) and incomplete JPEG streams are rejected.
+- Local batch conversion of still JPEG, PNG, and WebP images with 8-bit channels up to 36 megapixels. Tenka expands 1-, 2- and 4-bit grayscale PNGs to 8 bits. JPEG-to-JPEG XL conversion supports up to 80 megapixels. Each side is limited to 16,383 pixels and each input to 128 MiB. Multi-picture JPEG (MPO/MPF) and incomplete JPEG streams are rejected.
 - Best, Balance, and Cheap compression modes. Conversion preserves image dimensions.
-- Folder imports preserve the folder name and relative directory structure in the output directory.
+- Desktop folder imports keep the selected folder name and its subfolders. The command line copies the contents of the selected folder.
 - Full-resolution comparison with linked zoom and pan for JPEG, PNG, WebP, and JPEG XL images up to 36 megapixels.
 - Image details for both source files and results, including a preview, file properties, format mismatch warnings, and available EXIF metadata.
 - English and Russian interface with system, light, and dark themes.
@@ -37,11 +37,11 @@ Tenka is a Linux desktop image converter for JPEG XL and WebP. It uses an egui i
 | Drop files or folders, or select **+** | Add source images to the conversion queue. A folder import includes supported images in its subfolders. |
 | Format selector in the header | Choose JPEG XL or WebP. |
 | Mode selector in the header | **Best** prioritizes similarity. **Balance** weighs similarity and proportional size savings. **Cheap** picks the smallest result that passes the perceptual and local detail checks. |
-| Select **Output** | Choose the folder for converted images. |
+| Select **Output** | Choose the folder for converted images. Files inside a nested output folder remain visible and are skipped until you choose another destination. |
 | Select **Convert** | Start conversion. If **Output** is empty, the folder chooser opens in the directory of the first file still in the queue. Conversion starts after you choose a folder. Existing files are kept. |
-| Select **Cancel** during conversion | Stop the batch. Select **Convert** to continue with the pending files. Cancellation returns control while any remaining native codec work finishes without writing files. |
+| Select **Cancel** during conversion | Stop the batch. Select **Convert** to continue with the pending files. Cancellation discards unpublished files. Results that already have their final names stay in the output folder. |
 | Finish a conversion queue | See file counts, size savings, and time spent converting. Open the error panel or the common destination folder when available. |
-| Select **Retry failed** when the queue has finished | Retry only failed files after correcting the cause. |
+| Select **Retry failed** when the queue has finished | Retry failed files and rescan unreadable folders. Only recovered entries from previously failed paths are added. |
 | Select **Clear** | Remove all entries from the conversion queue and reset the output folder. |
 | Select the red **!** in the footer | View conversion errors. Select an error to jump to its queue row, or select the share icon to copy all errors. |
 | Select the red cross on a row | Remove that entry from the conversion queue. |
@@ -60,7 +60,7 @@ On Wayland, use **+** to import images and folders.
 
 Tenka looks for results smaller than the source and caps the output at the format's lossless size. If no smaller JPEG XL passes the selected mode's quality checks, Tenka saves the smallest acceptable candidate and flags any size increase. WebP conversion skips files without a smaller result. Above 36 megapixels, Best uses reversible JPEG-to-JPEG XL transcoding. Balance and Cheap also test lossy candidates.
 
-EXIF and XMP travel with converted images, including location data when present. Pixel conversions apply EXIF orientation once and normalize the orientation tag. Separate IPTC data requires reversible JPEG storage. If it cannot be preserved, conversion stops for that file. Color profiles and PNG gamma are applied during pixel conversion to sRGB.
+Tenka retains supported EXIF and XMP records, including location data. Pixel conversion applies the stored orientation once and updates the orientation records. Unsupported metadata such as extended XMP or separate IPTC requires reversible JPEG storage. Tenka stops that conversion if it cannot retain those records. Pixel conversion uses embedded color profiles or PNG color and gamma information to convert to sRGB.
 
 The footer estimates the time remaining from the latest ten completed files, using input bytes and pixel counts when available.
 
@@ -106,13 +106,15 @@ Open [`Tenka.flatpakref`](https://github.com/yrmuq/tenka/releases/latest/downloa
 ./Tenka-x86_64.AppImage convert ./Photos --output ./Converted --format jxl --mode balance > report.json 2> progress.jsonl
 ```
 
-Pass a file or a folder. A folder is scanned recursively for JPEG, PNG, and WebP. Its relative paths are preserved, so `Photos/2024/image.png` becomes `Converted/2024/image.jxl`. The defaults are `--format jxl --mode best`. Use `--delete-source` to delete each original after its output is saved and its contents have been rechecked. Skipped and failed conversions keep the source. Keep a backup for archival use. Output formats do not preserve arbitrary application-specific chunks or all source properties.
+Pass a file or a folder. A folder is scanned recursively for JPEG, PNG, and WebP. With the command above, `Photos/2024/image.png` becomes `Converted/2024/image.jxl`. Importing the same folder in the desktop app produces `Converted/Photos/2024/image.jxl`. The defaults are `--format jxl --mode best`.
+
+Keep backups. The quality score measures pixels. It cannot confirm that every source property or application-specific record survived. The desktop app always keeps originals. With `--delete-source`, the CLI deletes each original only after saving the result and rechecking the source. Skipped and failed conversions keep the source.
 
 Standard output contains one JSON report with counts, input and output sizes for saved images, and each file's result or error. Standard error carries newline-delimited JSON progress events. Exit codes are `0` for completion, `1` when any operation failed, `2` for invalid arguments, and `130` for cancellation. Ctrl+C returns the results already recorded. See the [error registry](docs/errors.md) for diagnostic IDs.
 
-If the scan is interrupted, `scan_complete` is false, `discovered` is the partial count, and `total` and `remaining` are null. Paths containing non-UTF-8 bytes include a companion `*_hex` field with their original bytes. A failed progress write sets `progress_error` and makes the command fail. File sizes in the JSON report are bytes. The GUI uses KiB and MiB.
+If the scan is interrupted, `scan_complete` is false, `discovered` is the partial count, and `total` and `remaining` are null. Paths containing non-UTF-8 bytes include a companion `*_hex` field with their original bytes. A failed progress write sets `progress_error` (`E237`) and stops a job that requested source deletion. If writing the final report fails, Tenka sends an `E236` error event to the progress stream if available. Either error returns exit code `1`. Earlier saves and deletions still apply. Check existing files before retrying to avoid duplicate outputs. File sizes in the JSON report are bytes. The GUI uses KiB and MiB.
 
-Rust integrations can call [`tenka_core::files::convert_folder`](crates/tenka-core/src/files/folders.rs) with a progress callback or [`convert_file`](crates/tenka-core/src/files.rs) for a single image.
+Rust integrations can call [`tenka_core::files::convert_folder`](crates/tenka-core/src/files/folders.rs) with a progress callback or [`convert_file`](crates/tenka-core/src/files.rs) for a single image. For in-memory files pass encoded bytes to [`optimize_for_conversion`](crates/tenka-core/src/lib.rs). The methods on a decoded `Source` work with pixels only.
 
 ---
 
@@ -127,6 +129,7 @@ Tenka is distributed under the [GNU General Public License, version 3](LICENSE).
 | jpegxl-rs | [inflation/jpegxl-rs](https://github.com/inflation/jpegxl-rs) | `GPL-3.0-or-later` | Rust bindings for JPEG XL. |
 | libjxl | [libjxl/libjxl](https://github.com/libjxl/libjxl) | `BSD-3-Clause` | JPEG XL codec. |
 | libwebp | [webmproject/libwebp](https://github.com/webmproject/libwebp) | `BSD-3-Clause` | WebP encoder for conversion and comparison. |
+| roxmltree | [RazrFalcon/roxmltree](https://github.com/RazrFalcon/roxmltree) | `MIT OR Apache-2.0` | XMP orientation parsing. |
 | kamadak-exif | [kamadak/exif-rs](https://github.com/kamadak/exif-rs) | `BSD-2-Clause` | EXIF metadata parsing. |
 | SSIMULACRA2 | [rust-av/ssimulacra2](https://github.com/rust-av/ssimulacra2) | `BSD-2-Clause` | Perceptual quality metric. |
 | ureq | [algesten/ureq](https://github.com/algesten/ureq) | `MIT OR Apache-2.0` | HTTPS checks for updates. |

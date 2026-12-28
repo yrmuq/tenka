@@ -9,48 +9,32 @@ use image::{
 use moxcms::{ColorProfile, DataColorSpace, Layout};
 use ssimulacra2::{ColorPrimaries, Rgb, TransferCharacteristic, compute_frame_ssimulacra2};
 
-use crate::{Error, MAX_JPEG_XL_PIXELS, MAX_PIXELS, MAX_SIDE, Result};
+use crate::{Error, MAX_JPEG_XL_PIXELS, MAX_PIXELS, MAX_SIDE, Result, Tags};
 
 pub fn decode(bytes: &[u8]) -> Result<RgbaImage> {
+    decode_with_tags(bytes, &Tags::read(bytes)?, MAX_PIXELS)
+}
+
+pub fn decode_with_tags(bytes: &[u8], tags: &Tags, max_pixels: u64) -> Result<RgbaImage> {
     let reader = Cursor::new(bytes);
     match image::guess_format(bytes) {
-        Ok(ImageFormat::Jpeg) => decode_jpeg(bytes, MAX_PIXELS),
+        Ok(ImageFormat::Jpeg) => decode_jpeg(bytes, max_pixels, tags.orientation()),
         Ok(ImageFormat::Png) => {
             let decoder = PngDecoder::with_limits(reader, limits(MAX_PIXELS))?;
             if decoder.is_apng()? {
                 return Err(Error::Animation);
             }
-            // png 0.18 stores gAMA in gama_chunk, while image's gamma_value reads source_gamma.
-            let gamma = png_gamma(bytes)?;
-            decode_with_limit(decoder, MAX_PIXELS, gamma)
+            decode_still(decoder, tags)
         }
         Ok(ImageFormat::WebP) => {
             let decoder = WebPDecoder::new(reader)?;
             if decoder.has_animation() {
                 return Err(Error::Animation);
             }
-            decode_still(decoder)
+            decode_still(decoder, tags)
         }
         _ => Err(Error::Format),
     }
-}
-
-fn png_gamma(bytes: &[u8]) -> Result<Option<f64>> {
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
-    decoder.set_ignore_text_chunk(true);
-    decoder.set_ignore_iccp_chunk(true);
-    let reader = decoder.read_info().map_err(|_| Error::Color)?;
-    let info = reader.info();
-    Ok(if info.srgb.is_some() {
-        None
-    } else {
-        info.gama_chunk
-            .map(|g| f64::from(g.into_scaled()) / 100000.0)
-    })
-}
-
-pub fn decode_large_jpeg(bytes: &[u8]) -> Result<RgbaImage> {
-    decode_jpeg(bytes, MAX_JPEG_XL_PIXELS)
 }
 
 fn limits(max_pixels: u64) -> Limits {
@@ -61,52 +45,75 @@ fn limits(max_pixels: u64) -> Limits {
     limits
 }
 
-fn decode_still(decoder: impl ImageDecoder) -> Result<RgbaImage> {
-    decode_with_limit(decoder, MAX_PIXELS, None)
-}
-
-fn decode_with_limit(
-    mut decoder: impl ImageDecoder,
-    max_pixels: u64,
-    gamma: Option<f64>,
-) -> Result<RgbaImage> {
-    decoder.set_limits(limits(max_pixels))?;
+fn decode_still(mut decoder: impl ImageDecoder, tags: &Tags) -> Result<RgbaImage> {
+    decoder.set_limits(limits(MAX_PIXELS))?;
     let (width, height) = decoder.dimensions();
-    check_dimension_limits(width, height, max_pixels)?;
+    check_dimensions(width, height)?;
     let color = decoder.color_type();
     if color.bits_per_pixel() / u16::from(color.channel_count()) != 8 {
         return Err(Error::BitDepth);
     }
-    let orientation = decoder.orientation()?;
     let profile = decoder.icc_profile()?;
     let mut decoded = DynamicImage::from_decoder(decoder)?;
-    decoded.apply_orientation(orientation);
-    match profile {
-        Some(icc) => to_srgb(decoded, &icc),
-        None => {
-            let mut image = decoded.into_rgba8();
-            if let Some(gamma) = gamma {
-                if gamma <= 0.0 {
-                    return Err(Error::Color);
-                }
-                let table: [u8; 256] = std::array::from_fn(|i| {
-                    let v = (i as f64 / 255.0).powf(1.0 / gamma);
-                    let value = if v <= 0.0031308 {
-                        12.92 * v
-                    } else {
-                        1.055 * v.powf(1.0 / 2.4) - 0.055
-                    };
-                    (value * 255.0).round() as u8
-                });
-                for pixel in image.pixels_mut() {
-                    for channel in &mut pixel.0[..3] {
-                        *channel = table[usize::from(*channel)];
-                    }
-                }
+    decoded.apply_orientation(tags.orientation());
+    if let Some(icc) = profile {
+        return to_srgb(decoded, &icc);
+    }
+    if tags.png_icc {
+        return Err(Error::Color);
+    }
+    if tags.gamma.is_none() && tags.chromaticities.is_none() {
+        return Ok(decoded.into_rgba8());
+    }
+    convert_profile(decoded, png_profile(tags)?)
+}
+
+fn png_profile(tags: &Tags) -> Result<ColorProfile> {
+    use moxcms::{Chromaticity, ColorPrimaries, ToneReprCurve, XyY};
+
+    let mut profile = ColorProfile::new_srgb();
+    if let Some(c) = tags.chromaticities {
+        let xy = |(x, y): (png::ScaledFloat, png::ScaledFloat)| {
+            let x = f64::from(x.into_scaled()) / 100_000.0;
+            let y = f64::from(y.into_scaled()) / 100_000.0;
+            if y == 0.0 || x + y > 1.0 {
+                return Err(Error::Color);
             }
-            Ok(image)
+            Ok(Chromaticity {
+                x: x as f32,
+                y: y as f32,
+            })
+        };
+        let white = xy(c.white)?;
+        let primaries = ColorPrimaries {
+            red: xy(c.red)?,
+            green: xy(c.green)?,
+            blue: xy(c.blue)?,
+        };
+        let (r, g, b) = (primaries.red, primaries.green, primaries.blue);
+        if ((r.x - b.x) * (g.y - b.y) - (g.x - b.x) * (r.y - b.y)).abs() < 1e-10 {
+            return Err(Error::Color);
+        }
+        profile.update_rgb_colorimetry(XyY::new(white.x.into(), white.y.into(), 1.0), primaries);
+        if !profile
+            .colorant_matrix()
+            .determinant()
+            .is_some_and(|d| d.is_finite() && d.abs() > 1e-10)
+        {
+            return Err(Error::Color);
         }
     }
+    if let Some(gamma) = tags.gamma {
+        if gamma.into_scaled() == 0 {
+            return Err(Error::Color);
+        }
+        let curve = ToneReprCurve::Parametric(vec![100_000.0 / gamma.into_scaled() as f32]);
+        profile.cicp = None;
+        profile.red_trc = Some(curve.clone());
+        profile.green_trc = Some(curve.clone());
+        profile.blue_trc = Some(curve);
+    }
+    Ok(profile)
 }
 
 pub fn check_dimensions(width: u32, height: u32) -> Result<()> {
@@ -123,62 +130,8 @@ pub fn check_dimension_limits(width: u32, height: u32, max_pixels: u64) -> Resul
     Ok(())
 }
 
-// Skip length-delimited metadata (including embedded thumbnails) before examining scan markers.
-fn validate_jpeg(bytes: &[u8]) -> Result<()> {
-    let mut index = 2;
-    let mut scan = false;
-    while index < bytes.len() {
-        if scan {
-            index += bytes[index..]
-                .iter()
-                .position(|&b| b == 0xff)
-                .ok_or(Error::InvalidJpeg)?;
-        }
-        if bytes.get(index) != Some(&0xff) {
-            return Err(Error::InvalidJpeg);
-        }
-        while bytes.get(index) == Some(&0xff) {
-            index += 1;
-        }
-        let marker = *bytes.get(index).ok_or(Error::InvalidJpeg)?;
-        index += 1;
-        match marker {
-            0 | 0xd0..=0xd7 if scan => continue,
-            0xd9 if scan => {
-                if bytes[index..].windows(2).any(|p| p == [0xff, 0xd8]) {
-                    return Err(Error::MultiPicture);
-                }
-                if bytes[index..].iter().any(|&v| !matches!(v, 0 | 0xff)) {
-                    return Err(Error::InvalidJpeg);
-                }
-                return Ok(());
-            }
-            0xd8 => return Err(Error::MultiPicture),
-            0 | 0xd9 => return Err(Error::InvalidJpeg),
-            _ => {}
-        }
-        let length = u16::from_be_bytes(
-            bytes
-                .get(index..index + 2)
-                .ok_or(Error::InvalidJpeg)?
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        if length < 2 || index + length > bytes.len() {
-            return Err(Error::InvalidJpeg);
-        }
-        if marker == 0xe2 && bytes[index + 2..index + length].starts_with(b"MPF\0") {
-            return Err(Error::MultiPicture);
-        }
-        scan = marker == 0xda;
-        index += length;
-    }
-    Err(Error::InvalidJpeg)
-}
-
-fn decode_jpeg(bytes: &[u8], max_pixels: u64) -> Result<RgbaImage> {
+fn decode_jpeg(bytes: &[u8], max_pixels: u64, orientation: Orientation) -> Result<RgbaImage> {
     use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
-    validate_jpeg(bytes)?;
     let options = DecoderOptions::default()
         .set_strict_mode(true)
         .set_max_width(usize::MAX)
@@ -188,10 +141,6 @@ fn decode_jpeg(bytes: &[u8], max_pixels: u64) -> Result<RgbaImage> {
     decoder.decode_headers().map_err(|_| Error::InvalidJpeg)?;
     let (w, h) = decoder.dimensions().ok_or(Error::InvalidJpeg)?;
     check_dimension_limits(w as u32, h as u32, max_pixels)?;
-    let orientation = decoder
-        .exif()
-        .and_then(|exif| Orientation::from_exif_chunk(exif))
-        .unwrap_or(Orientation::NoTransforms);
     let profile = decoder.icc_profile();
     let pixels = decoder.decode().map_err(|_| Error::InvalidJpeg)?;
     let mut decoded = DynamicImage::ImageRgb8(
@@ -204,13 +153,12 @@ fn decode_jpeg(bytes: &[u8], max_pixels: u64) -> Result<RgbaImage> {
     }
 }
 
-pub fn reversible_jpeg_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
-    validate_jpeg(bytes)?;
-    let mut decoder = JpegDecoder::new(Cursor::new(bytes))?;
+pub fn reversible_jpeg_dimensions(bytes: &[u8], orientation: Orientation) -> Result<(u32, u32)> {
+    let decoder = JpegDecoder::new(Cursor::new(bytes))?;
     let (width, height) = decoder.dimensions();
     // Bound the coefficient buffers allocated by libjxl before invoking the encoder.
     check_dimension_limits(width, height, MAX_JPEG_XL_PIXELS)?;
-    Ok(match decoder.orientation()? {
+    Ok(match orientation {
         Orientation::Rotate90
         | Orientation::Rotate270
         | Orientation::Rotate90FlipH
@@ -221,6 +169,10 @@ pub fn reversible_jpeg_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
 
 pub fn to_srgb(image: DynamicImage, icc: &[u8]) -> Result<RgbaImage> {
     let source = ColorProfile::new_from_slice(icc).map_err(|_| Error::Color)?;
+    convert_profile(image, source)
+}
+
+fn convert_profile(image: DynamicImage, source: ColorProfile) -> Result<RgbaImage> {
     let target = ColorProfile::new_srgb();
     let (layout, width, height, data) = match source.color_space {
         DataColorSpace::Rgb => {
@@ -563,6 +515,27 @@ mod tests {
             .write_image_data(&[128, 0, 255, 42])
             .unwrap();
         assert_eq!(decode(&bytes).unwrap().get_pixel(0, 0).0, [188, 0, 255, 42]);
+    }
+
+    #[test]
+    fn png_primaries_and_gamma_match_the_reference_color() {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_source_gamma(png::ScaledFloat::from_scaled(45455));
+        encoder.set_source_chromaticities(png::SourceChromaticities::new(
+            (0.3127, 0.329),
+            (0.64, 0.33),
+            (0.21, 0.71),
+            (0.15, 0.06),
+        ));
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[128, 200, 90, 42])
+            .unwrap();
+        // Little CMS with the corresponding RGB profile.
+        assert_eq!(decode(&bytes).unwrap().get_pixel(0, 0).0, [77, 201, 80, 42]);
     }
 
     #[test]
