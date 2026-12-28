@@ -1,8 +1,43 @@
 use std::sync::mpsc::{self, Receiver};
 
-use eframe::egui::{Color32, Context, Theme, ThemePreference, Ui};
+use eframe::egui::{
+    Color32, Context, FontData, FontDefinitions, FontFamily, Theme, ThemePreference, Ui,
+};
+use fontique::{Collection, FontWeight, GenericFamily};
 
-pub(crate) const CONVERT_ACCENT: Color32 = Color32::from_rgb(242, 143, 46);
+pub(crate) fn heading() -> FontFamily {
+    FontFamily::Name("Tenka heading".into())
+}
+
+pub(crate) fn install_fonts(context: &Context) {
+    static FONTS: std::sync::OnceLock<FontDefinitions> = std::sync::OnceLock::new();
+    let definitions = FONTS.get_or_init(|| {
+        let mut fonts = FontDefinitions::default();
+        let mut headings = fonts.families[&FontFamily::Proportional].clone();
+        let mut system = Collection::default();
+        let families: Vec<_> = system.generic_families(GenericFamily::SansSerif).collect();
+        let bold = families.into_iter().find_map(|id| {
+            let family = system.family(id)?;
+            let face = family.match_font(
+                Default::default(),
+                Default::default(),
+                FontWeight::BOLD,
+                false,
+            )?;
+            let (bytes, _) = face.load(None)?.into_raw_parts();
+            Some(FontData::from_blob(bytes, face.index()))
+        });
+        if let Some(data) = bold {
+            fonts.font_data.insert("System Bold".into(), data.into());
+            headings.insert(0, "System Bold".into());
+        }
+        fonts.families.insert(heading(), headings);
+        fonts
+    });
+    context.set_fonts(definitions.clone());
+}
+
+pub(crate) const CONVERT_ACCENT: Color32 = Color32::from_rgb(250, 146, 56);
 pub(crate) const ACCENT_TEXT: Color32 = Color32::from_gray(25);
 
 pub(crate) fn apply_light_text_contrast(context: &Context) {

@@ -2,8 +2,8 @@ use eframe::egui::{self, Context, ViewportCommand};
 
 use crate::{icons, language::Catalog};
 
-const DEFAULT_WIDTH: u16 = 760;
-const DEFAULT_HEIGHT: u16 = 620;
+const DEFAULT_WIDTH: u16 = 1080;
+const DEFAULT_HEIGHT: u16 = 720;
 const MIN_WIDTH: u16 = 760;
 const MIN_HEIGHT: u16 = 480;
 const MAX_DIMENSION: u16 = 8192;
@@ -97,6 +97,13 @@ impl WindowSize {
         {
             self.settings.height = height;
         }
+        // Older versions saved the locked default even if the user never resized it.
+        if storage.get_string("sidebar_width").is_none()
+            && !self.settings.resizable
+            && (self.settings.width, self.settings.height) == (760, 620)
+        {
+            self.settings = Settings::default();
+        }
         self.settings.clamp_size();
         if let Some(uppercase) = storage.get_string("uppercase_title") {
             match uppercase.as_str() {
@@ -128,6 +135,12 @@ impl WindowSize {
     }
 
     fn apply(&mut self, context: &Context) {
+        if let Some(screen) = context.input(|input| input.viewport().monitor_size) {
+            self.settings.width = self.settings.width.min(screen.x as u16);
+            self.settings.height = self.settings.height.min((screen.y - 60.0) as u16);
+            self.settings.clamp_size();
+        }
+
         let Settings { resizable, .. } = self.settings;
         let size = self.settings.size();
         let minimum = if resizable { MIN_SIZE } else { size };

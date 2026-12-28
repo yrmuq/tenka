@@ -1,9 +1,11 @@
 use std::{collections::VecDeque, time::Duration};
 
+use tenka_core::MAX_INPUT_BYTES;
+
 #[derive(Clone, Copy, Default)]
 pub struct InputSize {
     pub bytes: Option<u64>,
-    pub pixels: Option<u64>,
+    pub dimensions: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -50,11 +52,11 @@ impl Estimate {
         let processing_per_pixel = processing / pixels as f64;
         let seconds = remaining
             .map(|input| {
-                let read = input
-                    .bytes
-                    .map_or(read / samples, |size| read_per_byte * size as f64);
-                let processing = input.pixels.map_or(processing / samples, |size| {
-                    processing_per_pixel * size as f64
+                let read = input.bytes.map_or(read / samples, |size| {
+                    read_per_byte * size.min(MAX_INPUT_BYTES + 1) as f64
+                });
+                let processing = input.dimensions.map_or(processing / samples, |(w, h)| {
+                    processing_per_pixel * f64::from(w) * f64::from(h)
                 });
                 read + processing
             })
@@ -79,15 +81,15 @@ mod tests {
         let inputs = [
             InputSize {
                 bytes: Some(300),
-                pixels: Some(20),
+                dimensions: Some((4, 5)),
             },
             InputSize {
                 bytes: None,
-                pixels: Some(5),
+                dimensions: Some((1, 5)),
             },
             InputSize {
                 bytes: Some(50),
-                pixels: None,
+                dimensions: None,
             },
         ];
         assert_eq!(estimate.seconds(inputs.into_iter()), Some(37));

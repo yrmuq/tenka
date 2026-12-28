@@ -98,6 +98,10 @@ pub struct About {
 }
 
 impl About {
+    pub(crate) fn logo(&mut self, context: &Context) -> &TextureHandle {
+        &self.logo.get_or_insert_with(|| Logo::load(context)).texture
+    }
+
     pub fn open(&mut self) {
         self.open = true;
     }

@@ -287,15 +287,22 @@ fn scan_inputs(request: ScanRequest) -> ScannedInputs {
     }
 }
 
-pub fn probe_inputs() -> Sender<Vec<InputProbe>> {
+pub fn probe_inputs(context: &Context) -> Sender<Vec<InputProbe>> {
+    let context = context.clone();
     let (send, receive) = mpsc::channel::<Vec<InputProbe>>();
     std::thread::spawn(move || {
         for probes in receive {
+            let mut last_update = Instant::now();
             for probe in probes {
                 if let Some(result) = probe.result.upgrade() {
                     let _ = result.set(probe_input(&probe.path));
+                    if last_update.elapsed() >= Duration::from_millis(100) {
+                        context.request_repaint();
+                        last_update = Instant::now();
+                    }
                 }
             }
+            context.request_repaint();
         }
     });
     send
@@ -449,17 +456,16 @@ fn probe_input(path: &Path) -> InputSize {
         return InputSize::default();
     };
     let bytes = metadata.len();
-    let pixels = if bytes <= MAX_INPUT_BYTES {
+    let dimensions = if bytes <= MAX_INPUT_BYTES {
         File::open(path)
             .ok()
             .and_then(|file| Source::probe_dimensions(BufReader::new(file)))
-            .map(|(width, height)| u64::from(width) * u64::from(height))
     } else {
         None
     };
     InputSize {
-        bytes: Some(bytes.min(MAX_INPUT_BYTES + 1)),
-        pixels,
+        bytes: Some(bytes),
+        dimensions,
     }
 }
 
@@ -594,7 +600,7 @@ fn convert_one(
     }))
 }
 
-fn check_input_size(path: &Path) -> Result<(), Failure> {
+pub(crate) fn check_input_size(path: &Path) -> Result<(), Failure> {
     let metadata = fs::metadata(path).map_err(|error| Failure {
         label: 59,
         detail: error.to_string(),

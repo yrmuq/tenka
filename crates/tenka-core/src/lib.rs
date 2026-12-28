@@ -279,6 +279,28 @@ pub fn decode_for_comparison(bytes: &[u8]) -> Result<RgbaImage> {
     }
 }
 
+/// Return the oriented source dimensions and a centre-cropped sRGB thumbnail.
+pub fn thumbnail(bytes: &[u8], width: u32, height: u32) -> Result<((u32, u32), RgbaImage)> {
+    use image::imageops::{self, FilterType};
+
+    raster::check_dimensions(width, height)?;
+    if bytes.len() as u64 > MAX_INPUT_BYTES {
+        return Err(Error::Limits);
+    }
+    let image = raster::decode_with_tags(bytes, &Tags::read(bytes)?, MAX_JPEG_XL_PIXELS)?;
+    let (w, h) = image.dimensions();
+    let cw = ((h * width + height / 2) / height).clamp(1, w);
+    let ch = ((w * height + width / 2) / width).clamp(1, h);
+    let crop = imageops::crop_imm(&image, (w - cw) / 2, (h - ch) / 2, cw, ch);
+    // Very large sample blocks can overflow the integer thumbnail accumulator.
+    let pixels = if cw.div_ceil(width) * ch.div_ceil(height) > u32::MAX / 256 {
+        imageops::resize(&*crop, width, height, FilterType::Triangle)
+    } else {
+        imageops::thumbnail(&*crop, width, height)
+    };
+    Ok(((w, h), pixels))
+}
+
 /// Information obtained from an image's bytes, independent of its filename.
 pub struct ImageDetails {
     pub format: Option<String>,
@@ -1173,6 +1195,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn thumbnails_crop_the_centre_without_distorting_portraits_or_panoramas() {
+        for (w, h) in [(16, 24), (32, 12)] {
+            let image = RgbaImage::from_fn(w, h, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut bytes, ImageFormat::Png).unwrap();
+            let (dimensions, preview) = thumbnail(bytes.get_ref(), 16, 12).unwrap();
+            assert_eq!(dimensions, (w, h));
+            assert_eq!(preview.dimensions(), (16, 12));
+            assert_eq!(preview.get_pixel(8, 6), image.get_pixel(w / 2, h / 2));
+            assert_eq!(
+                preview.get_pixel(0, 0),
+                image.get_pixel((w - 16) / 2, (h - 12) / 2)
+            );
+        }
+        assert!(matches!(thumbnail(&[], 0, 12), Err(Error::Limits)));
+    }
+
+    #[test]
     fn image_details_read_exif_from_jpeg_and_report_its_signature() {
         let tiff = b"II*\0\x08\0\0\0\x01\0\x0f\x01\x02\0\x04\0\0\0Cam\0\0\0\0\0";
         let mut jpeg = b"\xff\xd8\xff\xe1".to_vec();
@@ -1295,6 +1335,9 @@ mod tests {
             )
             .unwrap();
         encoder.encode_image(&pixels).unwrap();
+        let (display_size, crop) = thumbnail(&input, 144, 108).unwrap();
+        assert_eq!(display_size, (96, 128));
+        assert_eq!(crop.dimensions(), (144, 108));
 
         let (dimensions, output) = optimize_for_conversion(
             &input,
