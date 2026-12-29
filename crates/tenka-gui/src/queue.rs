@@ -427,7 +427,7 @@ fn output_cell(ui: &mut Ui, area: Rect, status: &Status, catalog: &Catalog) -> O
         Status::Pending => (24, 24, p.muted),
         Status::Running => (25, 25, p.ink),
         Status::Excluded => (266, 265, p.muted),
-        Status::Done(Ok(None)) => (140, 107, p.muted),
+        Status::Done(Ok(None)) => (141, 107, p.muted),
         Status::ScanFailed { .. } | Status::Done(Err(_)) => (280, 280, ui.visuals().error_fg_color),
         Status::Done(Ok(Some(_))) => unreachable!(),
     };

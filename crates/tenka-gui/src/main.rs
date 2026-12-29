@@ -588,7 +588,7 @@ impl Tenka {
                     .num_columns(2)
                     .spacing(SPACING)
                     .show(ui, |ui| {
-                        let top = ui.cursor().top() - SPACING.y * 0.5;
+                        let top = ui.cursor().top();
                         ui.label(self.label(136));
                         let files = ui.horizontal(|ui| {
                             ui.label(summary.attempted().to_string());
@@ -599,7 +599,7 @@ impl Tenka {
                             );
                         });
                         ui.end_row();
-                        row_dividers.push(ui.cursor().top() - SPACING.y * 0.5);
+                        row_dividers.push(ui.cursor().top());
                         ui.label(self.label(137));
                         ui.horizontal(|ui| {
                             ui.label(self.catalog.file_size(summary.source_bytes));
@@ -614,7 +614,7 @@ impl Tenka {
                             );
                         });
                         ui.end_row();
-                        row_dividers.push(ui.cursor().top() - SPACING.y * 0.5);
+                        row_dividers.push(ui.cursor().top());
                         if summary.source_bytes > 0 {
                             let savings = summary.source_bytes.abs_diff(summary.output_bytes);
                             let percent =
@@ -638,18 +638,18 @@ impl Tenka {
                                 }),
                             );
                             ui.end_row();
-                            row_dividers.push(ui.cursor().top() - SPACING.y * 0.5);
+                            row_dividers.push(ui.cursor().top());
                         }
                         ui.label(self.label(140));
                         ui.label(self.catalog.elapsed(summary.elapsed.as_secs()));
                         ui.end_row();
                         if summary.skipped > 0 {
-                            row_dividers.push(ui.cursor().top() - SPACING.y * 0.5);
+                            row_dividers.push(ui.cursor().top());
                             ui.label(self.label(141));
                             ui.label(summary.skipped.to_string());
                             ui.end_row();
                         }
-                        let bottom = ui.cursor().top() - SPACING.y * 0.5;
+                        let bottom = ui.cursor().top();
                         (files.response.rect.left(), top..=bottom)
                     })
             })
@@ -1721,6 +1721,27 @@ mod tests {
     }
 
     #[test]
+    fn skipped_queue_row_shows_the_status_in_both_languages() {
+        let ctx = Context::default();
+        let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.add_inputs([InputFile::from(PathBuf::from("small.jpg"))]);
+        app.queue[0].status = Status::Done(Ok(None));
+        app.reindex();
+        for (language, skipped) in [("en", "Skipped"), ("ru", "Пропущено")] {
+            app.catalog = Catalog::new(language);
+            let queue = render_ui(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, MAIN_WINDOW_SIZE)),
+                    ..Default::default()
+                },
+                |ui| app.show_convert(ui),
+            );
+            assert!(text_position(&queue, skipped).is_some(), "{language}");
+        }
+    }
+
+    #[test]
     fn completion_after_resume_counts_only_this_batch_and_reuses_the_error_panel() {
         let ctx = Context::default();
         let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
@@ -1858,6 +1879,9 @@ mod tests {
             })
             .unwrap();
         assert!((table.center().x - center).abs() < 2.0, "{table:?}");
+        let first = text_position(&modal, "Files").unwrap();
+        let first_row_height = stats.y - first.y;
+        assert!((first.y - table.top() - first_row_height * 0.5).abs() < 2.0);
         assert!(modal.shapes.iter().any(|shape| {
             matches!(shape.shape, Shape::LineSegment { points: [a, b], .. }
                 if a.x == b.x && (a.y - table.top()).abs() < 1.0
