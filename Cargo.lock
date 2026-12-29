@@ -3258,7 +3258,6 @@ version = "0.9.0"
 dependencies = [
  "ctrlc",
  "eframe",
- "fontique",
  "futures-lite",
  "rfd",
  "semver",

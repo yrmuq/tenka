@@ -105,6 +105,7 @@ pub struct InputProbe {
 
 pub struct ComparisonPixels {
     pub dimensions: [usize; 2],
+    pub bytes: usize,
     pub tiles: Vec<(Rect, ColorImage)>,
 }
 
@@ -479,8 +480,12 @@ pub fn load_comparison(
     std::thread::spawn(move || {
         let result = check_input_size(&file)
             .and_then(|()| read_image(&file))
-            .and_then(|bytes| tenka_core::decode_for_comparison(&bytes).map_err(Failure::from))
-            .map(|image| {
+            .and_then(|bytes| {
+                tenka_core::decode_for_comparison(&bytes)
+                    .map(|image| (image, bytes.len()))
+                    .map_err(Failure::from)
+            })
+            .map(|(image, bytes)| {
                 let width = image.width() as usize;
                 let height = image.height() as usize;
                 let pixels = image.as_raw();
@@ -514,6 +519,7 @@ pub fn load_comparison(
                 }
                 ComparisonPixels {
                     dimensions: [width, height],
+                    bytes,
                     tiles,
                 }
             });

@@ -34,6 +34,7 @@ Tenka is a Linux desktop image converter for JPEG XL and WebP. It uses an egui i
 
 | Input | Action |
 | --- | --- |
+| Drag the title bar | Move either window. Double-click empty space in the bar to maximize or restore the window. The three buttons on the right minimize, maximize or restore, and close it. |
 | Drop files or folders, or select **Add** | Choose **Add files** or **Add folder** to populate the queue. A folder import includes supported images in its subfolders. |
 | **Output format** in Settings | Choose JPEG XL or WebP. |
 | **Mode** in Settings | **Best** prioritizes similarity. **Balance** weighs similarity and proportional size savings. **Cheap** picks the smallest result that passes the perceptual and local detail checks. |
@@ -50,7 +51,9 @@ Tenka is a Linux desktop image converter for JPEG XL and WebP. It uses an egui i
 | Select **…** on a row | View file details or reveal the original or result in its folder. Right-clicking the output size also lets you reveal the result. |
 | Select the thumbnail or information icon, or click the output size | Inspect the original or result. Expand **EXIF data** to view its tags. |
 | Double-click an image preview in its details | Open the file in the default image viewer. |
-| Select **Compare** in the header | Drop files into the comparison window or select **+**. Press **Mode** to switch between a shared split view and separate side-by-side images. The window limits loaded textures to 512 MiB. Use **Clear** to release them. Scroll to zoom at the pointer and drag with the left mouse button to pan together. |
+| Select **Compare** in the header | Drop images into the window or select **Add files**. **Add** brings in more images. The window limits loaded textures to 512 MiB. Use **Clear** to release them. |
+| **Split** or **Side by side** | Reveal different parts of the images in one frame or view them in separate panes. The captions show the file names, dimensions and sizes. |
+| Scroll over an image or use **−** and **+** | Zoom all images together. Scroll to zoom at the pointer. Drag an image to pan. Select the zoom factor to fit and recenter all images. |
 | Drag a border between images | Resize the comparison panes in either mode. Tenka remembers the proportions for each image count. |
 | Select the globe | Cycle through System, English, and Russian. |
 | Select the monitor, sun or moon | Cycle through system appearance, light and dark. |
@@ -125,7 +128,7 @@ Tenka is distributed under the [GNU General Public License, version 3](LICENSE).
 | Component | Upstream | License | Integration Details |
 | --- | --- | --- | --- |
 | egui / eframe | [emilk/egui](https://github.com/emilk/egui) | `MIT OR Apache-2.0` | Desktop interface. |
-| Fontique | [linebender/parley](https://github.com/linebender/parley) | `MIT OR Apache-2.0` | System font selection. |
+| Golos Text | [googlefonts/golos-text](https://github.com/googlefonts/golos-text) | `OFL-1.1` | Interface typeface. |
 | Smithay Clipboard | [Smithay/smithay-clipboard](https://github.com/Smithay/smithay-clipboard) | `MIT` | Wayland clipboard. |
 | jpegxl-rs | [inflation/jpegxl-rs](https://github.com/inflation/jpegxl-rs) | `GPL-3.0-or-later` | Rust bindings for JPEG XL. |
 | libjxl | [libjxl/libjxl](https://github.com/libjxl/libjxl) | `BSD-3-Clause` | JPEG XL codec. |

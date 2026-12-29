@@ -22,11 +22,11 @@
 - Judge compression and resizing against the same original at a common scale so that the search accounts for detail lost during resizing.
 - Keep the comparison window's zoom and pan tied to the same relative image coordinates at every rendered resolution.
 - In Split mode, draw every image into one shared frame and clip each image to its assigned region.
-- Lock main window resizing by default so the Secret menu unlock toggle matches its label.
+- Lock main window resizing by default. Allow explicit maximization and restore the saved dimensions and lock so the Secret menu still governs manual resizing.
 
 ## Compatibility Workarounds
 
-- Apply resize constraints after creation until Winit applies startup size hints to its fallback Wayland decorations. Winit 0.30 creates them too late.
+- Release the egui drag when handing resize gestures to the window manager. Some managers consume the pointer release, blocking the next resize until egui clears its drag state.
 - Keep the packaged desktop ID and Wayland window IDs identical so the compositor can look up the icon while Winit lacks support for setting a native Wayland window icon.
 - Remove only the current channel’s Wayland AppImage shadow launcher when an installed launcher is present or when running outside AppImage. A stale entry can hide the installed launcher even on X11. Retire this workaround when native window icons work without a launcher.
 - Keep `--window` accepted as a main-window launch flag while shared desktop checks invoke the binary with it.

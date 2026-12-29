@@ -1,0 +1,303 @@
+use eframe::egui::{
+    Color32, CursorIcon, PointerButton, Pos2, Rect, ResizeDirection, Role, Sense, Stroke,
+    StrokeKind, Ui, ViewportCommand, WidgetInfo, pos2, vec2,
+};
+
+use crate::{Catalog, WindowSize, theme, workspace::Palette};
+
+pub(crate) fn brand(
+    ui: &Ui,
+    area: Rect,
+    logo: &eframe::egui::TextureHandle,
+    title: &str,
+) -> Option<f32> {
+    use eframe::egui::{Image, TextStyle, TextWrapMode, WidgetText};
+    if area.width() < 32.0 {
+        return None;
+    }
+    let y = area.center().y;
+    let mark = Rect::from_center_size(pos2(area.left() + 16.0, y), vec2(32.0, 32.0));
+    Image::new(logo).paint_at(ui, mark);
+    let x = mark.right() + 10.0;
+    let size = if area.width() < 196.0 { 17.0 } else { 23.0 };
+    let ink = Palette::new(ui).ink;
+    let brand = theme::text(title, size, 740.0)
+        .extra_letter_spacing(-1.1)
+        .color(ink);
+    let title = WidgetText::from(brand).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Body,
+    );
+    let right = x + title.size().x;
+    if right > area.right() {
+        return None;
+    }
+    ui.painter()
+        .galley(pos2(x, y - title.size().y * 0.5), title, ink);
+    Some(right)
+}
+
+#[derive(Clone, Copy)]
+enum Control {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+fn button(ui: &Ui, center: Pos2, control: Control, catalog: &Catalog) -> bool {
+    let (slot, label) = match control {
+        Control::Minimize => ("minimize", 282),
+        Control::Maximize => ("maximize", 283),
+        Control::Restore => ("maximize", 284),
+        Control::Close => ("close", 142),
+    };
+    let hint = catalog.text(label);
+    let id = ui.scope_id().with(("window", slot));
+    let rect = Rect::from_center_size(center, vec2(32.0, 32.0));
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(hint);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), hint));
+    let p = Palette::new(ui);
+    let painter = ui.painter();
+    let hover = ui.ctx().animate_bool_responsive(id, response.hovered());
+    let press = ui
+        .ctx()
+        .animate_bool_responsive(id.with("press"), response.is_pointer_button_down_on());
+    let (background, foreground) = if matches!(control, Control::Close) {
+        (Color32::from_rgb(200, 57, 64), Color32::WHITE)
+    } else {
+        (p.subtle, p.ink)
+    };
+    let fill = p.surface.lerp_to_gamma(background, hover);
+    painter.rect_filled(rect.shrink(2.0 * press), 8, fill);
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            8,
+            Stroke::new(1.5, theme::CONVERT_ACCENT),
+            StrokeKind::Inside,
+        );
+    }
+    let stroke = Stroke::new(
+        1.3,
+        p.ink
+            .lerp_to_gamma(p.surface, 0.18)
+            .lerp_to_gamma(foreground, hover),
+    );
+    let square = |at, side| Rect::from_center_size(at, vec2(side, side));
+    match control {
+        Control::Minimize => {
+            painter.hline(center.x - 5.0..=center.x + 5.0, center.y, stroke);
+        }
+        Control::Maximize => {
+            painter.rect_stroke(square(center, 9.0), 2, stroke, StrokeKind::Middle);
+        }
+        Control::Restore => {
+            let shift = vec2(1.5, -1.5);
+            painter.rect_stroke(square(center + shift, 8.0), 2, stroke, StrokeKind::Middle);
+            painter.rect(
+                square(center - shift, 8.0),
+                2,
+                fill,
+                stroke,
+                StrokeKind::Middle,
+            );
+        }
+        Control::Close => {
+            for offset in [vec2(4.5, 4.5), vec2(4.5, -4.5)] {
+                painter.line_segment([center - offset, center + offset], stroke);
+            }
+        }
+    }
+    response.clicked()
+}
+
+/// Register the background before placing toolbar controls so they own their clicks.
+pub(crate) fn title_bar(
+    ui: &mut Ui,
+    area: Rect,
+    catalog: &Catalog,
+    window: Option<&mut WindowSize>,
+) -> Rect {
+    let id = ui.scope_id().with("title_bar");
+    let title = ui.interact(area, id, Sense::CLICK);
+    let (pressed, dragging, maximized) = ui.input(|input| {
+        let pointer = &input.pointer;
+        (
+            pointer.primary_pressed(),
+            pointer.primary_down() && pointer.is_decidedly_dragging(),
+            input.viewport().maximized == Some(true),
+        )
+    });
+    // A drag-only layer would also receive drags that began on toolbar buttons.
+    if pressed {
+        ui.data_mut(|data| data.insert_temp(id, title.is_pointer_button_down_on()));
+    }
+    if dragging && ui.data_mut(|data| data.remove_temp::<bool>(id)) == Some(true) {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+
+    let at = |offset| pos2(area.right() - offset, area.center().y);
+    if button(ui, at(101.0), Control::Minimize, catalog) {
+        ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+    }
+    let toggle = if maximized {
+        Control::Restore
+    } else {
+        Control::Maximize
+    };
+    if button(ui, at(66.0), toggle, catalog) || title.double_clicked() {
+        if !maximized && let Some(window) = window {
+            window.prepare_maximize(ui.ctx());
+        }
+        ui.ctx()
+            .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+    }
+    if button(ui, at(31.0), Control::Close, catalog) {
+        ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+    }
+    area.with_max_x(area.right() - 128.0)
+}
+
+/// Register the edges last, above any full-bleed image or title bar.
+pub(crate) fn resize_edges(ui: &mut Ui, area: Rect, window: Option<&WindowSize>) {
+    use CursorIcon::*;
+    use ResizeDirection::*;
+
+    if window.is_some_and(|window| !window.resizable())
+        || ui.input(|input| {
+            let viewport = input.viewport();
+            viewport.maximized == Some(true) || viewport.fullscreen == Some(true)
+        })
+    {
+        return;
+    }
+    const EDGE: f32 = 6.0;
+    let area = area.intersect(ui.clip_rect());
+    let corner = |pos| Rect::from_center_size(pos, vec2(22.0, 22.0)).intersect(area);
+    let sides = [
+        (area.with_max_y(area.top() + EDGE), North, ResizeVertical),
+        (area.with_min_y(area.bottom() - EDGE), South, ResizeVertical),
+        (area.with_max_x(area.left() + EDGE), West, ResizeHorizontal),
+        (area.with_min_x(area.right() - EDGE), East, ResizeHorizontal),
+        (corner(area.left_top()), NorthWest, ResizeNwSe),
+        (corner(area.right_top()), NorthEast, ResizeNeSw),
+        (corner(area.left_bottom()), SouthWest, ResizeNeSw),
+        (corner(area.right_bottom()), SouthEast, ResizeNwSe),
+    ];
+    let id = ui.scope_id().with("window_edges");
+    for (i, (rect, direction, cursor)) in sides.into_iter().enumerate() {
+        let response = ui
+            .interact(rect, id.with(i), Sense::DRAG)
+            .on_hover_and_drag_cursor(cursor);
+        if response.drag_started_by(PointerButton::Primary) {
+            // The window manager takes the grab and may consume the button release.
+            ui.ctx().stop_dragging();
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::BeginResize(direction));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        tests::{click, render_ui},
+        window_size::DEFAULT_SIZE,
+    };
+    use eframe::egui::{Context, Event, RawInput, ViewportId};
+
+    fn frame(
+        context: &Context,
+        mut window: Option<&mut WindowSize>,
+        scale: f32,
+        maximized: bool,
+        events: Vec<Event>,
+    ) -> Vec<ViewportCommand> {
+        let area = Rect::from_min_size(Pos2::ZERO, DEFAULT_SIZE);
+        let mut input = RawInput {
+            screen_rect: Some(area),
+            events,
+            ..Default::default()
+        };
+        let viewport = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+        viewport.native_pixels_per_point = Some(scale);
+        viewport.maximized = Some(maximized);
+        let catalog = Catalog::new("ru");
+        let output = render_ui(context, input, |ui| {
+            if let Some(size) = window.as_deref_mut() {
+                size.update(ui.ctx());
+            }
+            title_bar(ui, area.with_max_y(66.0), &catalog, window.as_deref_mut());
+            resize_edges(ui, area, window.as_deref());
+        });
+        output.viewport_output[&ViewportId::ROOT].commands.clone()
+    }
+
+    #[test]
+    fn edges_and_corners_resize_without_stealing_title_controls() {
+        use ResizeDirection::*;
+        for scale in [1.0, 1.5, 2.0] {
+            let context = Context::default();
+            let draw = |events| frame(&context, None, scale, false, events);
+            draw(vec![]);
+            for (x, y, direction) in [
+                (4., 300., West),
+                (1076., 300., East),
+                (500., 4., North),
+                (500., 716., South),
+                (8., 8., NorthWest),
+                (1072., 8., NorthEast),
+                (8., 712., SouthWest),
+                (1072., 712., SouthEast),
+            ] {
+                let mut press = click(pos2(x, y));
+                press.pop();
+                assert!(
+                    draw(press).contains(&ViewportCommand::BeginResize(direction)),
+                    "{scale} {direction:?}"
+                );
+                draw(vec![Event::PointerGone]);
+            }
+            for (x, expected) in [
+                (979., ViewportCommand::Minimized(true)),
+                (1049., ViewportCommand::Close),
+            ] {
+                assert!(draw(click(pos2(x, 33.))).contains(&expected));
+            }
+            for (x, drags) in [(979., false), (400., true)] {
+                let mut press = click(pos2(x, 33.));
+                let release = press.pop().unwrap();
+                draw(press);
+                let moved = draw(vec![Event::PointerMoved(pos2(x + 30., 33.))]);
+                assert_eq!(moved.contains(&ViewportCommand::StartDrag), drags);
+                draw(vec![release]);
+            }
+        }
+    }
+
+    #[test]
+    fn maximization_temporarily_releases_the_size_lock() {
+        let context = Context::default();
+        let mut size = WindowSize::new();
+        let mut draw = |maximized, events| frame(&context, Some(&mut size), 1.0, maximized, events);
+        draw(false, vec![]);
+        draw(false, vec![]);
+        let toggle = || click(pos2(1014., 33.));
+        let commands = draw(false, toggle());
+        assert!(commands.contains(&ViewportCommand::Resizable(true)));
+        assert!(commands.contains(&ViewportCommand::Maximized(true)));
+        assert!(!draw(true, vec![]).contains(&ViewportCommand::Maximized(false)));
+        assert!(draw(true, toggle()).contains(&ViewportCommand::Maximized(false)));
+        let restored = draw(false, vec![]);
+        assert!(restored.contains(&ViewportCommand::Resizable(false)));
+        assert!(restored.contains(&ViewportCommand::InnerSize(DEFAULT_SIZE)));
+        assert!(!size.resizable());
+    }
+}

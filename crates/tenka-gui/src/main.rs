@@ -1,4 +1,5 @@
 mod about;
+mod chrome;
 mod cli;
 mod comparison;
 mod comparison_layout;
@@ -9,6 +10,7 @@ mod image_info;
 mod jobs;
 mod language;
 mod queue;
+mod segments;
 mod summary;
 mod theme;
 mod thumbnails;
@@ -41,8 +43,6 @@ use summary::Summary;
 use tenka_core::{OptimizationMode, Options, OutputFormat};
 use window_size::{DEFAULT_SIZE as MAIN_WINDOW_SIZE, ToolsPosition, WindowSize};
 
-const ADD_IMAGES_SIZE: egui::Vec2 = egui::vec2(34.0, 30.0);
-const DROP_AREA_SIDE_MARGIN: i8 = 20;
 const STABLE: bool = cfg!(feature = "stable-channel");
 const APP_ID: &str = if STABLE {
     "io.github.yrmuq.tenka"
@@ -119,6 +119,7 @@ fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id(APP_ID)
+            .with_decorations(false)
             .with_icon(icon),
         window_builder: Some(Box::new(|window| {
             window
@@ -444,7 +445,7 @@ impl Tenka {
         const ROW_HEIGHT: f32 = 28.0;
         ui.set_width(WIDTH);
         ui.horizontal(|ui| {
-            ui.strong(self.label(124));
+            ui.label(theme::text(self.label(124), 15.0, 600.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icons::share(ui, self.label(125)).clicked() {
                     let text = errors
@@ -506,8 +507,8 @@ impl Tenka {
             return;
         };
         let id = egui::Id::unique("conversion_summary");
-        let section_gap = 6.0;
-        let response = egui::Modal::new(id).show(context, |ui| {
+        let section_gap = 12.0;
+        let response = crate::theme::modal(context, id).show(context, |ui| {
             ui.set_width(360.0);
             let header_x = ui.available_rect_before_wrap().x_range();
             let header = ui.horizontal(|ui| {
@@ -526,14 +527,33 @@ impl Tenka {
             // The totals count attempts. The error panel lists unresolved queue entries.
             let open_errors = self.errors > 0
                 && ui
-                    .button(format!("{} · {}", self.label(124), self.errors))
+                    .vertical_centered(|ui| {
+                        ui.add_space(section_gap);
+                        ui.button(
+                            theme::text(
+                                format!("{} · {}", self.label(124), self.errors),
+                                14.0,
+                                530.0,
+                            )
+                            .color(ui.visuals().error_fg_color),
+                        )
+                    })
+                    .inner
                     .clicked();
             let open_folder = summary.folder().is_some_and(|_| {
                 ui.add_space(section_gap);
-                let size = egui::vec2(0.0, header.response.rect.height());
-                ui.vertical_centered(|ui| ui.add(Button::new(self.label(143)).min_size(size)))
-                    .inner
-                    .clicked()
+                ui.vertical_centered(|ui| {
+                    ui.add(
+                        Button::new(
+                            theme::text(self.label(143), 14.0, 600.0).color(theme::ACCENT_TEXT),
+                        )
+                        .fill(theme::CONVERT_ACCENT)
+                        .corner_radius(9)
+                        .min_size(egui::vec2(96.0, 36.0)),
+                    )
+                })
+                .inner
+                .clicked()
             });
             (open_errors, open_folder)
         });
@@ -551,7 +571,8 @@ impl Tenka {
     }
 
     fn show_completion_totals(&self, ui: &mut Ui, summary: &Summary, width_id: egui::Id) {
-        const SPACING: egui::Vec2 = egui::vec2(16.0, 6.0);
+        const SPACING: egui::Vec2 = egui::vec2(28.0, 12.0);
+        let p = workspace::Palette::new(ui);
         let width = ui.data(|data| data.get_temp::<f32>(width_id).unwrap_or_default());
         let inset = if width > 0.0 {
             ((ui.available_width() - width) * 0.5).max(SPACING.x * 0.5)
@@ -572,7 +593,10 @@ impl Tenka {
                         let files = ui.horizontal(|ui| {
                             ui.label(summary.attempted().to_string());
                             icons::right_arrow(ui);
-                            ui.label(summary.converted.to_string());
+                            ui.label(
+                                theme::text(summary.converted.to_string(), 14.0, 600.0)
+                                    .color(p.ink),
+                            );
                         });
                         ui.end_row();
                         row_dividers.push(ui.cursor().top() - SPACING.y * 0.5);
@@ -580,7 +604,14 @@ impl Tenka {
                         ui.horizontal(|ui| {
                             ui.label(self.catalog.file_size(summary.source_bytes));
                             icons::right_arrow(ui);
-                            ui.label(self.catalog.file_size(summary.output_bytes));
+                            ui.label(
+                                theme::text(
+                                    self.catalog.file_size(summary.output_bytes),
+                                    14.0,
+                                    600.0,
+                                )
+                                .color(p.ink),
+                            );
                         });
                         ui.end_row();
                         row_dividers.push(ui.cursor().top() - SPACING.y * 0.5);
@@ -594,10 +625,18 @@ impl Tenka {
                                 138
                             };
                             ui.label(self.label(label));
-                            ui.strong(format!(
-                                "{} ({percent:.0}%)",
-                                self.catalog.file_size(savings)
-                            ));
+                            ui.label(
+                                theme::text(
+                                    format!("{} ({percent:.0}%)", self.catalog.file_size(savings)),
+                                    14.0,
+                                    600.0,
+                                )
+                                .color(if label == 138 {
+                                    p.success
+                                } else {
+                                    ui.visuals().warn_fg_color
+                                }),
+                            );
                             ui.end_row();
                             row_dividers.push(ui.cursor().top() - SPACING.y * 0.5);
                         }
@@ -625,7 +664,7 @@ impl Tenka {
         let border = Rect::from_x_y_ranges(body.x_range().expand(SPACING.x * 0.5), rows);
         let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
         ui.painter()
-            .rect_stroke(border, 0.0, stroke, egui::StrokeKind::Inside);
+            .rect_stroke(border, 10, stroke, egui::StrokeKind::Inside);
         ui.painter()
             .vline(values_x - SPACING.x * 0.5, border.y_range(), stroke);
         for row in row_dividers {
@@ -1098,39 +1137,6 @@ fn theme_id(theme: ThemePreference) -> u16 {
     }
 }
 
-fn empty_drop_area(ui: &mut Ui, hint: &str, button_label: &str, enabled: bool) -> egui::Response {
-    let (area, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
-    ui.painter().rect_stroke(
-        area,
-        0,
-        ui.visuals().widgets.noninteractive.bg_stroke,
-        egui::StrokeKind::Inside,
-    );
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(area)
-            .layout(egui::Layout::top_down(egui::Align::Center)),
-        |ui| {
-            let content_height = ui.text_style_height(&egui::TextStyle::Body)
-                + ui.spacing().item_spacing.y
-                + ADD_IMAGES_SIZE.y;
-            ui.add_space(((area.height() - content_height) * 0.5).max(0.0));
-            ui.label(hint);
-            add_images_button(ui, button_label, enabled)
-        },
-    )
-    .inner
-}
-
-fn add_images_button(ui: &mut Ui, label: &str, enabled: bool) -> egui::Response {
-    let response = ui.add_enabled(
-        enabled,
-        Button::new(RichText::new("+").size(20.0)).min_size(ADD_IMAGES_SIZE),
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-    response.on_hover_text(label)
-}
-
 fn queue_cell(ui: &mut Ui, cell: Rect, contents: impl FnOnce(&mut Ui)) {
     ui.scope_builder(
         egui::UiBuilder::new()
@@ -1372,7 +1378,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(info.x > MAIN_WINDOW_SIZE.x - 55.0);
+        assert!((MAIN_WINDOW_SIZE.x - 175.0..MAIN_WINDOW_SIZE.x - 128.0).contains(&info.x));
         render(click(info));
         for _ in 0..3 {
             render(Vec::new());
@@ -1877,7 +1883,7 @@ mod tests {
             .iter()
             .filter(|shape| {
                 matches!(shape.shape, Shape::LineSegment { points: [a, b], .. }
-                    if a.y == b.y && (b.x - a.x - 10.0).abs() < 0.1)
+                    if table.contains(a) && a.y == b.y && (b.x - a.x - 10.0).abs() < 0.1)
             })
             .count();
         assert_eq!(arrow_shafts, 2);

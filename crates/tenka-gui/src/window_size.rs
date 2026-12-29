@@ -45,6 +45,13 @@ impl Settings {
     }
 }
 
+// A window manager can acknowledge a maximize request asynchronously or ignore it.
+enum SizeLock {
+    Normal,
+    Maximizing { deadline: f64 },
+    Maximized,
+}
+
 pub struct WindowSize {
     settings: Settings,
     uppercase_title: bool,
@@ -52,6 +59,7 @@ pub struct WindowSize {
     last_inner_size: Option<egui::Vec2>,
     resize_pending: bool,
     starting: bool,
+    lock: SizeLock,
 }
 
 impl WindowSize {
@@ -63,7 +71,12 @@ impl WindowSize {
             last_inner_size: None,
             resize_pending: false,
             starting: true,
+            lock: SizeLock::Normal,
         }
+    }
+
+    pub(crate) fn resizable(&self) -> bool {
+        self.settings.resizable
     }
 
     pub fn uppercase_title(&self) -> bool {
@@ -141,7 +154,12 @@ impl WindowSize {
             self.settings.clamp_size();
         }
 
-        let Settings { resizable, .. } = self.settings;
+        self.lock = SizeLock::Normal;
+        self.set_constraints(context, self.settings.resizable);
+        self.resize_pending = true;
+    }
+
+    fn set_constraints(&self, context: &Context, resizable: bool) {
         let size = self.settings.size();
         let minimum = if resizable { MIN_SIZE } else { size };
         let maximum = if resizable {
@@ -149,7 +167,6 @@ impl WindowSize {
         } else {
             size
         };
-        // Apply the lock after Winit creates its Wayland decoration frame.
         context.send_viewport_cmd(ViewportCommand::Resizable(resizable));
         context.send_viewport_cmd(ViewportCommand::MinInnerSize(minimum));
         context.send_viewport_cmd(ViewportCommand::MaxInnerSize(maximum));
@@ -158,7 +175,17 @@ impl WindowSize {
             minimized: true,
             maximize: resizable,
         });
-        self.resize_pending = true;
+    }
+
+    pub(crate) fn prepare_maximize(&mut self, context: &Context) {
+        if !self.settings.resizable {
+            const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+            self.set_constraints(context, true);
+            self.lock = SizeLock::Maximizing {
+                deadline: context.input(|input| input.time) + WAIT.as_secs_f64(),
+            };
+            context.request_repaint_after(WAIT);
+        }
     }
 
     pub fn update(&mut self, context: &Context) {
@@ -173,9 +200,29 @@ impl WindowSize {
             (
                 viewport.fullscreen == Some(true),
                 viewport.maximized == Some(true),
-                viewport.inner_rect.map(|rect| rect.size()),
+                // Wayland supplies the surface size but no global window position.
+                viewport.inner_rect.map(|rect| rect.size()).or_else(|| {
+                    (self.settings.resizable && viewport.minimized != Some(true))
+                        .then(|| input.viewport_rect().size())
+                }),
             )
         });
+        match self.lock {
+            SizeLock::Normal => {}
+            _ if maximized => {
+                self.lock = SizeLock::Maximized;
+                return;
+            }
+            SizeLock::Maximizing { deadline } => {
+                let remaining = deadline - context.input(|input| input.time);
+                if remaining > 0.0 {
+                    context.request_repaint_after_secs(remaining as f32);
+                    return;
+                }
+                self.apply(context);
+            }
+            SizeLock::Maximized => self.apply(context),
+        }
         if fullscreen || maximized {
             if self.resize_pending || !self.settings.resizable {
                 let command = if fullscreen {
@@ -209,9 +256,11 @@ impl WindowSize {
 
     pub fn show(&mut self, context: &Context, catalog: &Catalog) -> bool {
         let previous = self.settings;
-        let dialog =
-            egui::Modal::new(egui::Id::unique("tenka_window_settings")).show(context, |ui| {
+        let dialog = crate::theme::modal(context, egui::Id::unique("tenka_window_settings")).show(
+            context,
+            |ui| {
                 ui.set_width(310.0);
+                ui.spacing_mut().item_spacing.y = 8.0;
                 ui.horizontal(|ui| {
                     ui.heading(catalog.text(178));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -254,7 +303,8 @@ impl WindowSize {
                     self.uppercase_title = false;
                     self.tools_position = ToolsPosition::Right;
                 }
-            });
+            },
+        );
         if previous != self.settings {
             self.apply(context);
             self.update(context);

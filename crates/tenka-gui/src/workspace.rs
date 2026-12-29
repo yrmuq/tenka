@@ -1,3 +1,4 @@
+pub(super) use crate::segments::segments;
 use eframe::egui::{
     self, Align, Atom, Atoms, Button, Color32, CursorIcon, IdSalt, Label, Layout, Rect, Response,
     RichText, Sense, Stroke, ThemePreference, Ui, UiBuilder, pos2, vec2,
@@ -23,23 +24,29 @@ pub(super) struct Palette {
     pub line: Color32,
     pub ink: Color32,
     pub muted: Color32,
+    pub secondary: Color32,
     pub success: Color32,
     pub badge: Color32,
 }
 
 impl Palette {
     pub fn new(ui: &Ui) -> Self {
+        Self::for_dark(ui.visuals().dark_mode)
+    }
+
+    pub fn for_dark(dark_mode: bool) -> Self {
         let color = |light: u32, dark: u32| {
-            let [_, r, g, b] = if ui.visuals().dark_mode { dark } else { light }.to_be_bytes();
+            let [_, r, g, b] = if dark_mode { dark } else { light }.to_be_bytes();
             Color32::from_rgb(r, g, b)
         };
         Self {
             surface: color(0xffffff, 0x191e26),
             panel: color(0xf7f8fa, 0x202731),
-            subtle: color(0xebeef2, 0x303a47),
-            line: color(0xdfe4ea, 0x374150),
+            subtle: color(0xe9ecf0, 0x303a47),
+            line: color(0xe4e6e9, 0x374150),
             ink: color(0x1b2837, 0xeff3fa),
-            muted: color(0x5d6a7c, 0xabb9cb),
+            muted: color(0x626e80, 0xabb9cb),
+            secondary: color(0x455260, 0xc3cfdd),
             success: color(0x157553, 0x74ddb1),
             badge: color(0xe4f6ed, 0x203f39),
         }
@@ -50,7 +57,7 @@ pub(super) fn line(rect: Rect, y: f32, height: f32) -> Rect {
     Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), height))
 }
 
-pub(super) fn label(ui: &mut Ui, area: Rect, text: RichText) -> Response {
+pub(super) fn label(ui: &mut Ui, area: Rect, text: impl Into<egui::WidgetText>) -> Response {
     let mut child = ui.new_child(
         UiBuilder::new()
             .max_rect(area)
@@ -65,19 +72,26 @@ pub(super) fn divider(ui: &mut Ui, area: Rect, id: &str, visible: bool) -> f32 {
     let response = ui
         .interact(rect, ui.scope_id().with(id), Sense::drag())
         .on_hover_and_drag_cursor(CursorIcon::ResizeHorizontal);
-    let active = response.hovered() || response.dragged();
-    if active || visible {
-        let stroke = if active {
-            Stroke::new(2.0, theme::CONVERT_ACCENT)
+    let active = ui.ctx().animate_bool_responsive(
+        response.id.with("focus"),
+        response.hovered() || response.dragged(),
+    );
+    if active > 0.0 || visible {
+        let line = if visible {
+            Palette::new(ui).line
         } else {
-            Stroke::new(1.0, Palette::new(ui).line)
+            Color32::TRANSPARENT
         };
+        let stroke = Stroke::new(
+            1.0 + active,
+            line.lerp_to_gamma(theme::CONVERT_ACCENT, active),
+        );
         ui.painter().vline(rect.center().x, area.y_range(), stroke);
     }
     response.drag_delta().x
 }
 
-enum Action {
+pub(super) enum Action {
     Add,
     Clear,
     Pick,
@@ -87,26 +101,52 @@ enum Action {
     Cancel,
 }
 
-fn action(ui: &mut Ui, area: Rect, kind: Action, name: &str, enabled: bool) -> Response {
+pub(super) fn action(ui: &mut Ui, area: Rect, kind: Action, name: &str, enabled: bool) -> Response {
     use Glyph::*;
     let p = Palette::new(ui);
     let (left, right, color, fill) = match kind {
         Action::Add => (Some(Plus), Some(ChevronDown), p.ink, p.surface),
         Action::Clear => (Some(Trash), None, p.muted, Color32::TRANSPARENT),
-        Action::Compare => (Some(Compare), None, p.ink, Color32::TRANSPARENT),
+        Action::Compare => (Some(Compare), None, p.secondary, Color32::TRANSPARENT),
         Action::Pick => (Some(Folder), Some(FolderOpen), p.ink, p.surface),
         Action::Cancel => (None, None, Color32::WHITE, Color32::from_rgb(181, 47, 55)),
         Action::Convert => (None, Some(Right), theme::ACCENT_TEXT, theme::CONVERT_ACCENT),
         Action::Import => (Some(Plus), None, theme::ACCENT_TEXT, theme::CONVERT_ACCENT),
     };
-    let font = if matches!(kind, Action::Convert | Action::Cancel) {
-        16.0
-    } else {
-        14.0
+    let (size, weight) = match kind {
+        Action::Convert | Action::Cancel => (16.0, 630.0),
+        Action::Import => (14.0, 630.0),
+        Action::Compare => (14.0, 500.0),
+        Action::Add => (14.0, 570.0),
+        Action::Clear => (14.0, 490.0),
+        Action::Pick => (14.0, 480.0),
     };
-    let mut text = RichText::new(name).color(color).size(font);
-    if matches!(kind, Action::Convert | Action::Import | Action::Cancel) {
-        text = text.family(theme::heading());
+    let text = theme::text(name, size, weight).color(color);
+    let id = ui.next_auto_id().with("action");
+    let hover = ui
+        .ctx()
+        .animate_bool_responsive(id, enabled && ui.rect_contains_pointer(area));
+    let bordered = matches!(kind, Action::Add | Action::Pick);
+    let primary = matches!(kind, Action::Cancel | Action::Convert | Action::Import);
+    let fill = if primary {
+        fill.lerp_to_gamma(Color32::WHITE, hover * 0.10)
+    } else if bordered {
+        fill.lerp_to_gamma(p.panel, hover)
+    } else {
+        p.subtle.gamma_multiply(hover * 0.68)
+    };
+    if (bordered || primary) && enabled {
+        let shadow = egui::Shadow {
+            offset: [0, 2],
+            blur: 4 + (4.0 * hover) as u8,
+            spread: 0,
+            color: if primary {
+                fill.gamma_multiply(0.10 + 0.15 * hover)
+            } else {
+                Color32::from_black_alpha(7 + (7.0 * hover) as u8)
+            },
+        };
+        ui.painter().add(shadow.as_shape(area, 10));
     }
     let mut atoms = Atoms::new(text);
     let before = IdSalt::new("before");
@@ -124,13 +164,17 @@ fn action(ui: &mut Ui, area: Rect, kind: Action, name: &str, enabled: bool) -> R
         if !enabled {
             ui.disable();
         }
-        let border = if matches!(kind, Action::Add | Action::Pick) {
-            Stroke::new(1.0, p.line)
+        let border = if bordered {
+            Stroke::new(1.0, p.line.lerp_to_gamma(p.muted, 0.13 + hover * 0.29))
         } else {
             Stroke::NONE
         };
         let widget = Button::new(atoms)
-            .gap(9.0)
+            .gap(if matches!(kind, Action::Convert) {
+                14.0
+            } else {
+                9.0
+            })
             .truncate()
             .min_size(area.size())
             .fill(fill)
@@ -144,11 +188,16 @@ fn action(ui: &mut Ui, area: Rect, kind: Action, name: &str, enabled: bool) -> R
                 } else {
                     color
                 };
-                icons::draw(ui, rect.center(), icon, tint);
+                let shift = if matches!(icon, Right) {
+                    hover * 3.0
+                } else {
+                    0.0
+                };
+                icons::draw(ui, rect.center() + vec2(shift, 0.0), icon, tint);
             }
         }
         let response = widget.response.on_hover_cursor(CursorIcon::PointingHand);
-        if response.hovered() || response.has_focus() {
+        if response.has_focus() && !response.hovered() {
             ui.painter().rect_stroke(
                 area,
                 10,
@@ -160,97 +209,116 @@ fn action(ui: &mut Ui, area: Rect, kind: Action, name: &str, enabled: bool) -> R
     })
 }
 
-fn segments<T: Copy + Eq>(
+pub(super) fn drop_target(
     ui: &mut Ui,
     area: Rect,
-    selected: &mut T,
-    choices: &[(T, &str, &str)],
+    title: &str,
+    formats: &str,
+    add_label: &str,
     enabled: bool,
-) {
+    scanning: bool,
+) -> bool {
     let p = Palette::new(ui);
-    ui.painter().rect_filled(area, 10, p.subtle);
-    let inner = area.shrink(4.0);
-    let width = inner.width() / choices.len() as f32;
-    for (i, &(value, title, hint)) in choices.iter().enumerate() {
-        let rect = Rect::from_min_size(
-            inner.min + vec2(width * i as f32, 0.0),
-            vec2(width, inner.height()),
+    let over = ui.input(|input| !input.raw.hovered_files.is_empty());
+    let lift = ui
+        .ctx()
+        .animate_bool_responsive(ui.scope_id().with("drop_hover"), over);
+    let mut border = vec![];
+    egui::epaint::tessellator::path::rounded_rectangle(
+        &mut border,
+        egui::epaint::RoundedRect::new(area.shrink(1.0), 14.0),
+    );
+    border.push(border[0]);
+    let line_color = p.line.lerp_to_gamma(p.muted, 0.17);
+    let stroke = Stroke::new(1.2, line_color.lerp_to_gamma(theme::CONVERT_ACCENT, lift));
+    ui.painter().rect_filled(
+        area,
+        14,
+        p.surface.lerp_to_gamma(p.panel, 0.25 + 0.65 * lift),
+    );
+    ui.painter()
+        .extend(egui::Shape::dashed_line(&border, stroke, 6.0, 4.0));
+    let art_height = if area.height() > 310.0 {
+        136.0
+    } else if area.height() > 230.0 {
+        92.0
+    } else {
+        0.0
+    };
+    let center = area.center() + vec2(0.0, art_height * 0.5 - 44.0);
+    if art_height > 0.0 {
+        let art = Rect::from_center_size(
+            center - vec2(0.0, 23.0 + art_height * 0.5 + lift * 5.0),
+            vec2(art_height * 1.47, art_height),
         );
-        let current = value == *selected;
-        let response = ui
-            .place(rect, |ui: &mut Ui| {
-                theme::accent_selection(ui);
-                ui.spacing_mut().button_padding.x = 2.0;
-                let name = RichText::new(title)
-                    .size(if width < 79.0 { 13.0 } else { 14.0 })
-                    .color(if current { p.ink } else { p.muted });
-                ui.add_enabled(
-                    enabled,
-                    Button::selectable(
-                        current,
-                        if current {
-                            name.family(theme::heading())
-                        } else {
-                            name
-                        },
-                    )
-                    .truncate()
-                    .fill(if current {
-                        p.surface
-                    } else {
-                        Color32::TRANSPARENT
-                    })
-                    .stroke(Stroke::NONE)
-                    .corner_radius(7),
-                )
-            })
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(hint);
-        if response.hovered() || response.has_focus() {
-            ui.painter().rect_stroke(
-                rect,
-                7,
-                Stroke::new(1.0, theme::CONVERT_ACCENT),
-                egui::StrokeKind::Inside,
+        if scanning {
+            ui.place(
+                art,
+                egui::Spinner::new().size(36.0).color(theme::CONVERT_ACCENT),
             );
-        }
-        if response.clicked() {
-            *selected = value;
+        } else {
+            icons::empty_art(ui, art);
         }
     }
+    let size = if area.width() < 480.0 {
+        15.0
+    } else if area.width() < 540.0 {
+        18.0
+    } else {
+        21.0
+    };
+    ui.place(
+        line(area, center.y - 15.0, 30.0),
+        Label::new(
+            theme::text(title, size, 620.0)
+                .extra_letter_spacing(-0.7)
+                .color(p.ink),
+        )
+        .truncate(),
+    )
+    .on_hover_text(title);
+    ui.place(
+        line(area, center.y + 21.0, 21.0),
+        Label::new(theme::text(formats, 14.0, 430.0).color(p.muted)).truncate(),
+    );
+    let add = Rect::from_center_size(center + vec2(0.0, 86.0), vec2(182.0, 44.0));
+    action(ui, add, Action::Import, add_label, enabled).clicked()
 }
 
 impl Tenka {
     pub(super) fn show_convert(&mut self, ui: &mut Ui) {
         let area = ui.available_rect_before_wrap();
-        let minimum = crate::window_size::MIN_SIZE;
-        if area.width() < minimum.x || area.height() < minimum.y {
-            // Keyboard zoom can leave fewer logical points than the native window minimum.
+        let p = Palette::new(ui);
+        let top = if area.height() < 610.0 { 50.0 } else { 66.0 };
+        let (header, content) = area.split_top_bottom_at_y(area.top() + top);
+        ui.painter().rect_filled(area, 0, p.surface);
+        self.header(ui, header);
+        let minimum = crate::window_size::MIN_SIZE - vec2(0.0, top);
+        if content.width() < minimum.x || content.height() < minimum.y {
+            // Keep the title bar reachable when keyboard zoom exceeds the viewport.
+            let mut child = ui.new_child(UiBuilder::new().max_rect(content));
+            child.shrink_clip_rect(content);
             egui::ScrollArea::both()
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
+                .show(&mut child, |ui| {
                     let (bounds, _) =
                         ui.allocate_exact_size(ui.available_size().max(minimum), Sense::hover());
                     self.workspace(ui, bounds);
                 });
         } else {
-            self.workspace(ui, area);
+            self.workspace(ui, content);
         }
+        ui.painter()
+            .hline(area.x_range(), header.bottom(), Stroke::new(1.0, p.line));
+        crate::chrome::resize_edges(ui, area, Some(&self.window_size));
     }
 
     fn workspace(&mut self, ui: &mut Ui, area: Rect) {
         let p = Palette::new(ui);
-        let short = area.height() < 610.0;
-        let top = if short { 50.0 } else { 66.0 };
-        let (header, content) = area.split_top_bottom_at_y(area.top() + top);
         let max_width = (area.width() - MIN_QUEUE).clamp(MIN_SIDEBAR, 480.0);
         let width = self.sidebar_width.clamp(MIN_SIDEBAR, max_width);
-        let (left, right) = content.split_left_right_at_x(area.right() - width);
-        ui.painter().rect_filled(area, 0, p.surface);
+        let (left, right) = area.split_left_right_at_x(area.right() - width);
         ui.painter().rect_filled(right, 0, p.panel);
-        ui.painter()
-            .hline(area.x_range(), header.bottom(), Stroke::new(1.0, p.line));
-        self.header(ui, header);
         self.settings(ui, right);
         self.files(ui, left);
         let delta = divider(ui, right.with_max_x(right.left()), "sidebar", true);
@@ -262,42 +330,53 @@ impl Tenka {
 
     fn header(&mut self, ui: &mut Ui, area: Rect) {
         let p = Palette::new(ui);
+        let center_x = area.center().x;
+        let area = crate::chrome::title_bar(ui, area, &self.catalog, Some(&mut self.window_size));
         let y = area.center().y;
-        let mark = Rect::from_center_size(pos2(area.left() + 40.0, y), vec2(32.0, 32.0));
-        ui.place(
-            mark,
-            egui::Image::new(self.about.logo(ui.ctx())).fit_to_exact_size(mark.size()),
-        );
-        let title = app_title(self.window_size.uppercase_title());
-        label(
-            ui,
-            area.with_min_x(mark.right() + 10.0)
-                .with_max_x(mark.right() + 166.0),
-            RichText::new(title)
-                .size(23.0)
-                .family(theme::heading())
-                .color(p.ink),
-        );
+        let compact = area.width() < 486.0;
         let button =
             |offset: f32| Rect::from_center_size(pos2(area.right() - offset, y), vec2(30.0, 30.0));
         let x = match self.window_size.tools_position() {
             ToolsPosition::Left => area.left() + 286.0,
-            ToolsPosition::Center => area.center().x,
-            ToolsPosition::Right => area.right() - 236.0,
+            ToolsPosition::Center => center_x,
+            ToolsPosition::Right => area.right() - 196.0,
+        }
+        .min(area.right() - 196.0);
+        let compare = if compact {
+            button(147.0)
+        } else {
+            Rect::from_center_size(pos2(x, y), vec2(128.0, 35.0))
         };
-        let compare = Rect::from_center_size(pos2(x, y), vec2(144.0, 35.0));
-        if action(ui, compare, Action::Compare, self.label(109), true).clicked() {
+        let brand = area
+            .with_min_x(area.left() + 24.0)
+            .with_max_x(compare.left());
+        crate::chrome::brand(
+            ui,
+            brand,
+            self.about.logo(ui.ctx()),
+            app_title(self.window_size.uppercase_title()),
+        );
+        let open = if compact {
+            ui.place(compare, |ui: &mut Ui| {
+                icons::compare(ui, self.label(109), true)
+            })
+            .on_hover_text(self.label(109))
+            .clicked()
+        } else {
+            action(ui, compare, Action::Compare, self.label(109), true).clicked()
+        };
+        if open {
             self.open_comparison(&[]);
         }
         ui.painter().vline(
-            area.right() - 150.0,
+            area.right() - 126.0,
             y - 11.0..=y + 11.0,
             Stroke::new(1.0, p.line),
         );
         let mut tools = ui.new_child(UiBuilder::new().max_rect(area));
-        tools.visuals_mut().override_text_color = Some(p.muted);
+        tools.visuals_mut().override_text_color = Some(p.secondary);
         if tools
-            .place(button(37.0), |ui: &mut Ui| {
+            .place(button(23.0), |ui: &mut Ui| {
                 icons::about(ui, self.label(153))
             })
             .clicked()
@@ -306,7 +385,7 @@ impl Tenka {
         }
         let theme_label = format!("{} · {}", self.label(4), self.label(theme_id(self.theme)));
         if tools
-            .place(button(76.0), |ui: &mut Ui| {
+            .place(button(60.0), |ui: &mut Ui| {
                 icons::theme(ui, self.theme, &theme_label)
             })
             .clicked()
@@ -325,7 +404,7 @@ impl Tenka {
         };
         let language_label = format!("{} · {language}", self.label(3));
         if tools
-            .place(button(115.0), |ui: &mut Ui| {
+            .place(button(97.0), |ui: &mut Ui| {
                 icons::globe(ui, &language_label)
             })
             .clicked()
@@ -352,9 +431,8 @@ impl Tenka {
         let title = label(
             ui,
             head.with_max_x(head.left() + 130.0),
-            RichText::new(self.label(267))
-                .size(if narrow { 20.0 } else { 23.0 })
-                .family(theme::heading())
+            theme::text(self.label(267), if narrow { 20.0 } else { 23.0 }, 670.0)
+                .extra_letter_spacing(-0.8)
                 .color(p.ink),
         );
         let count = self.queue.len().to_string();
@@ -366,7 +444,7 @@ impl Tenka {
         ui.painter().rect_filled(badge, 7, p.subtle);
         ui.place(
             badge,
-            Label::new(RichText::new(count).color(p.muted).size(14.0)),
+            Label::new(theme::text(count, 14.0, 600.0).color(p.muted)),
         );
         let enabled =
             self.worker.is_none() && self.add_dialog.is_none() && self.folder_picker.is_none();
@@ -426,47 +504,16 @@ impl Tenka {
     }
 
     fn drop_zone(&mut self, ui: &mut Ui, area: Rect, enabled: bool) {
-        let p = Palette::new(ui);
-        let over = ui.input(|input| !input.raw.hovered_files.is_empty());
-        let mut border = vec![];
-        egui::epaint::tessellator::path::rounded_rectangle(
-            &mut border,
-            egui::epaint::RoundedRect::new(area.shrink(1.0), 14.0),
-        );
-        border.push(border[0]);
-        let stroke = Stroke::new(1.5, if over { theme::CONVERT_ACCENT } else { p.line });
-        ui.painter()
-            .extend(egui::Shape::dashed_line(&border, stroke, 7.0, 5.0));
-        let center = area.center();
-        let compact = area.height() < 310.0;
-        let art = if compact {
-            Rect::from_center_size(center - vec2(0.0, 48.0), vec2(145.0, 99.0))
-        } else {
-            Rect::from_center_size(center - vec2(0.0, 53.0), vec2(200.0, 136.0))
-        };
-        let center = center - vec2(0.0, if compact { 24.0 } else { 0.0 });
-        if self.scans_pending == 0 {
-            icons::empty_art(ui, art);
-        } else {
-            ui.place(art, egui::Spinner::new().size(36.0));
-        }
-        let hint = self.label(if self.scans_pending > 0 { 149 } else { 277 });
-        ui.place(
-            line(area, center.y + 22.0, 30.0),
-            Label::new(
-                RichText::new(hint)
-                    .size(if area.width() < 540.0 { 18.0 } else { 21.0 })
-                    .family(theme::heading())
-                    .color(p.ink),
-            )
-            .truncate(),
-        );
-        ui.place(
-            line(area, center.y + 57.0, 21.0),
-            Label::new(RichText::new(self.label(278)).size(14.0).color(p.muted)),
-        );
-        let add = Rect::from_center_size(center + vec2(0.0, 118.0), vec2(210.0, 44.0));
-        if action(ui, add, Action::Import, self.label(151), enabled).clicked() {
+        let scanning = self.scans_pending != 0;
+        if drop_target(
+            ui,
+            area,
+            self.label(if scanning { 149 } else { 277 }),
+            self.label(278),
+            self.label(151),
+            enabled,
+            scanning,
+        ) {
             self.add_dialog = Some(crate::jobs::pick_images(
                 ui.ctx(),
                 self.label(65).into(),
@@ -492,9 +539,8 @@ impl Tenka {
         label(
             ui,
             heading.with_min_x(panel.left() + 28.0),
-            RichText::new(self.label(268))
-                .family(theme::heading())
-                .size(18.0)
+            theme::text(self.label(268), 18.0, 650.0)
+                .extra_letter_spacing(-0.4)
                 .color(p.ink),
         );
         let height = if short { 35.0 } else { 44.0 };
@@ -503,18 +549,18 @@ impl Tenka {
             label(
                 ui,
                 line(panel, y, 20.0),
-                RichText::new(caption).size(14.0).color(p.ink),
+                theme::text(caption, 14.0, 530.0).color(p.secondary),
             );
             line(panel, y + gap, height)
         };
-        let format = field(self.label(73), top + if short { 37.0 } else { 60.0 });
+        let format = field(self.label(73), top + if short { 37.0 } else { 61.0 });
         let mode = field(
             self.label(110),
             format.bottom() + if short { 9.0 } else { 24.0 },
         );
         let folder = field(
             self.label(9),
-            mode.bottom() + if short { 9.0 } else { 56.0 },
+            mode.bottom() + if short { 9.0 } else { 52.0 },
         );
         let formats = OutputFormat::ALL.map(|format| (format, format.name(), self.label(73)));
         segments(ui, format, &mut self.format, &formats, !busy);
@@ -532,7 +578,7 @@ impl Tenka {
                 .2;
             let mut hint_ui =
                 ui.new_child(UiBuilder::new().max_rect(line(panel, mode.bottom() + 7.0, 40.0)));
-            hint_ui.add(Label::new(RichText::new(hint).size(12.5).color(p.muted)).wrap());
+            hint_ui.add(Label::new(theme::text(hint, 12.0, 470.0).color(p.muted)).wrap());
         }
         let picking = self.folder_picker.is_some() || self.add_dialog.is_some();
         let title = self
@@ -591,9 +637,12 @@ impl Tenka {
                 ui.new_child(UiBuilder::new().max_rect(line(area, area.bottom() - 40.0, 40.0)));
             child.add(
                 Label::new(
-                    RichText::new(self.label(if self.scans_pending > 0 { 149 } else { 279 }))
-                        .size(13.0)
-                        .color(p.muted),
+                    theme::text(
+                        self.label(if self.scans_pending > 0 { 149 } else { 279 }),
+                        13.0,
+                        470.0,
+                    )
+                    .color(p.muted),
                 )
                 .wrap(),
             );
@@ -603,19 +652,17 @@ impl Tenka {
         let fraction = done as f32 / total.max(1) as f32;
         let bottom = area.bottom();
         let status = line(area, bottom - 80.0, 22.0);
-        let text = format!(
-            "{}  {} {} {}",
-            self.label(if self.errors > 0 { 275 } else { 135 }),
-            done,
-            self.label(276),
-            total
-        );
-        label(
+        let state = self.label(if self.errors > 0 { 275 } else { 135 });
+        let count = format!("{done} {} {total}", self.label(276));
+        let text = egui::WidgetText::concat(
             ui,
-            status.with_max_x(status.right() - 45.0),
-            RichText::new(&text).color(p.ink).size(14.0),
-        )
-        .on_hover_text(text);
+            [
+                theme::text(format!("{state} "), 14.0, 440.0).color(p.muted),
+                theme::text(&count, 14.0, 600.0).color(p.ink),
+            ],
+        );
+        label(ui, status.with_max_x(status.right() - 45.0), text)
+            .on_hover_text(format!("{state} {count}"));
         let percent = format!("{}%", done.saturating_mul(100) / total.max(1));
         let right = |ui: &mut Ui, rect: Rect, text: String, color| {
             let mut child = ui.new_child(
@@ -623,12 +670,21 @@ impl Tenka {
                     .max_rect(rect)
                     .layout(Layout::right_to_left(Align::Center)),
             );
-            child.add(Label::new(RichText::new(text).size(14.0).color(color)).truncate());
+            child.add(Label::new(theme::text(text, 14.0, 600.0).color(color)).truncate());
         };
-        right(ui, status, percent, p.muted);
+        right(ui, status, percent, p.ink);
         let track = line(area, bottom - 49.0, 7.0);
         ui.painter().rect_filled(track, 4, p.subtle);
-        if done > 0 {
+        let fraction = ui.ctx().animate_value_with_time(
+            ui.scope_id().with("completed"),
+            fraction,
+            if done == 0 {
+                0.0
+            } else {
+                ui.style().animation_time
+            },
+        );
+        if fraction > 0.0 {
             ui.painter().rect_filled(
                 track.with_max_x(track.left() + track.width() * fraction),
                 4,
@@ -646,9 +702,7 @@ impl Tenka {
         label(
             ui,
             saved.with_max_x(saved.right() - 93.0),
-            RichText::new(self.label(if growth { 139 } else { 138 }))
-                .size(13.5)
-                .color(p.muted),
+            theme::text(self.label(if growth { 139 } else { 138 }), 14.0, 440.0).color(p.muted),
         );
         right(ui, saved, size, value_color);
         let info = line(area, bottom - 111.0, 27.0);

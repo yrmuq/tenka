@@ -135,104 +135,123 @@ impl About {
         let logo = self.logo.get_or_insert_with(|| Logo::load(context));
         let checking = self.request.is_some();
         let layout = self.table_layout;
-        let response = egui::Modal::new(egui::Id::unique("about_tenka")).show(context, |ui| {
-            ui.set_width(688.0);
-            ui.visuals_mut().hyperlink_color = if ui.visuals().dark_mode {
-                CONVERT_ACCENT
-            } else {
-                egui::Color32::from_rgb(162, 74, 0)
-            };
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::close(ui, catalog.text(142)).clicked() {
-                        ui.close_kind(egui::UiKind::Modal);
-                    }
-                });
-            });
-            ui.add_space(12.0);
-            let area = ui.available_rect_before_wrap();
-            let inset = if layout.width > 0.0 {
-                ((area.width() - layout.width) * 0.5).max(0.0)
-            } else {
-                0.0
-            };
-            let table_left = area.left() + inset;
-            let column_stride = MIN_COLUMN_WIDTH + COLUMN_SPACING;
-            let upstream = if layout.upstream > 0.0 {
-                layout.upstream
-            } else {
-                column_stride
-            };
-            let details = if layout.details > 0.0 {
-                layout.details
-            } else {
-                2.0 * column_stride
-            };
-            let title_left = table_left + upstream;
-            let mut title_font = egui::TextStyle::Heading.resolve(ui.style());
-            title_font.size *= if crate::STABLE { 2.0 } else { 1.45 };
-            let title = ui.painter().layout_no_wrap(
-                crate::app_title(window.uppercase_title()).into(),
-                title_font,
-                ui.visuals().text_color(),
-            );
-            let spacing = ui.spacing().item_spacing;
-            let project_left = table_left + details;
-            let row_height = ui.text_style_height(&egui::TextStyle::Body);
-            let line_height = ui.spacing().interact_size.y.max(row_height) + spacing.y;
-            let project_top = area.top() + (logo.anchor.y - 1.5 * row_height - spacing.y).max(0.0);
-            let project_area =
-                egui::Rect::from_min_max(egui::pos2(project_left, project_top), area.max);
-            let (check_for_updates, license_y, table_top) = ui
-                .scope_builder(egui::UiBuilder::new().max_rect(project_area), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(catalog.text(154));
-                        ui.hyperlink_to("GitHub", REPOSITORY);
-                    });
-                    let license = ui.horizontal(|ui| {
-                        ui.label(catalog.text(155));
-                        ui.hyperlink_to(env!("CARGO_PKG_LICENSE"), LICENSE);
-                    });
-                    let check = ui.horizontal_wrapped(|ui| {
-                        ui.label(catalog.text(156));
-                        ui.label(crate::app_version());
-                        if !crate::STABLE {
-                            ui.hyperlink_to(
-                                catalog.text(246),
-                                concat!(env!("CARGO_PKG_REPOSITORY"), "/releases"),
-                            );
-                            return false;
+        let response =
+            crate::theme::modal(context, egui::Id::unique("about_tenka")).show(context, |ui| {
+                ui.set_width(688.0);
+                ui.visuals_mut().hyperlink_color = if ui.visuals().dark_mode {
+                    CONVERT_ACCENT
+                } else {
+                    egui::Color32::from_rgb(162, 74, 0)
+                };
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icons::close(ui, catalog.text(142)).clicked() {
+                            ui.close_kind(egui::UiKind::Modal);
                         }
-                        ui.add_enabled(!checking, egui::Button::new(catalog.text(157)))
-                            .clicked()
                     });
-                    let table_top = ui.next_widget_position().y + 2.0 * line_height;
-                    show_update_status(ui, catalog, checking, self.status.as_ref());
-                    (check.inner, license.response.rect.center().y, table_top)
-                })
-                .inner;
-            let title_rect = egui::Rect::from_min_size(
-                egui::pos2(title_left, license_y - title.size().y * 0.5),
-                title.size(),
-            );
-            ui.put(title_rect, egui::Label::new(title));
-            let logo_rect = egui::Rect::from_min_size(
-                egui::pos2(table_left, license_y) - logo.anchor,
-                LOGO_SIZE,
-            );
-            let logo_clicked = ui
-                .put(
-                    logo_rect,
-                    egui::Image::new(&logo.texture)
-                        .fit_to_exact_size(LOGO_SIZE)
-                        .sense(egui::Sense::click()),
-                )
-                .clicked();
-            ui.add_space((table_top - ui.next_widget_position().y).max(0.0));
-            let measured = show_components(ui, catalog, inset);
-            ui.add_space(line_height);
-            (check_for_updates, logo_clicked, measured)
-        });
+                });
+                ui.add_space(12.0);
+                let area = ui.available_rect_before_wrap();
+                let inset = if layout.width > 0.0 {
+                    ((area.width() - layout.width) * 0.5).max(0.0)
+                } else {
+                    0.0
+                };
+                let table_left = area.left() + inset;
+                let column_stride = MIN_COLUMN_WIDTH + COLUMN_SPACING;
+                let upstream = if layout.upstream > 0.0 {
+                    layout.upstream
+                } else {
+                    column_stride
+                };
+                let details = if layout.details > 0.0 {
+                    layout.details
+                } else {
+                    2.0 * column_stride
+                };
+                let title_left = table_left + upstream;
+                let mut title_font = egui::TextStyle::Heading.resolve(ui.style());
+                title_font.size *= if crate::STABLE { 2.0 } else { 1.45 };
+                let title = ui.painter().layout_no_wrap(
+                    crate::app_title(window.uppercase_title()).into(),
+                    title_font,
+                    ui.visuals().text_color(),
+                );
+                let spacing = ui.spacing().item_spacing;
+                let project_left = table_left + details;
+                let row_height = ui.text_style_height(&egui::TextStyle::Body);
+                let line_height = ui.spacing().interact_size.y.max(row_height) + spacing.y;
+                let project_top =
+                    area.top() + (logo.anchor.y - 1.5 * row_height - spacing.y).max(0.0);
+                let project_area =
+                    egui::Rect::from_min_max(egui::pos2(project_left, project_top), area.max);
+                let (check_for_updates, license_y, table_top) = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(project_area), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(catalog.text(154));
+                            ui.hyperlink_to("GitHub", REPOSITORY);
+                        });
+                        let license = ui.horizontal(|ui| {
+                            ui.label(catalog.text(155));
+                            ui.hyperlink_to(env!("CARGO_PKG_LICENSE"), LICENSE);
+                        });
+                        let check = ui.horizontal_wrapped(|ui| {
+                            ui.label(catalog.text(156));
+                            ui.label(crate::app_version());
+                            if !crate::STABLE {
+                                ui.hyperlink_to(
+                                    catalog.text(246),
+                                    concat!(env!("CARGO_PKG_REPOSITORY"), "/releases"),
+                                );
+                                return false;
+                            }
+                            ui.add_enabled(!checking, egui::Button::new(catalog.text(157)))
+                                .clicked()
+                        });
+                        let table_top = ui.next_widget_position().y + 2.0 * line_height;
+                        show_update_status(ui, catalog, checking, self.status.as_ref());
+                        (check.inner, license.response.rect.center().y, table_top)
+                    })
+                    .inner;
+                let title_rect = egui::Rect::from_min_size(
+                    egui::pos2(title_left, license_y - title.size().y * 0.5),
+                    title.size(),
+                );
+                ui.put(title_rect, egui::Label::new(title));
+                let logo_rect = egui::Rect::from_min_size(
+                    egui::pos2(table_left, license_y) - logo.anchor,
+                    LOGO_SIZE,
+                );
+                let logo_clicked = ui
+                    .put(
+                        logo_rect,
+                        egui::Image::new(&logo.texture)
+                            .fit_to_exact_size(LOGO_SIZE)
+                            .sense(egui::Sense::click()),
+                    )
+                    .clicked();
+                ui.add_space((table_top - ui.next_widget_position().y).max(0.0));
+                let height = context.content_rect().height();
+                let measured = if height >= 620.0 {
+                    show_components(ui, catalog, inset)
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height((height - 270.0).max(100.0))
+                        .auto_shrink([false, true])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                        )
+                        .show(ui, |ui| {
+                            ui.add_space(6.0);
+                            let measured = show_components(ui, catalog, inset);
+                            ui.add_space(6.0);
+                            measured
+                        })
+                        .inner
+                };
+                ui.add_space(spacing.y);
+                (check_for_updates, logo_clicked, measured)
+            });
         let (check_for_updates, logo_clicked, measured) = response.inner;
         if (layout.width - measured.width).abs() > 0.5
             || (layout.upstream - measured.upstream).abs() > 0.5
@@ -337,9 +356,9 @@ fn show_components(ui: &mut Ui, catalog: &Catalog, inset: f32) -> TableLayout {
             .spacing(egui::vec2(COLUMN_SPACING, ROW_SPACING))
             .show(ui, |ui| {
                 let top = ui.cursor().top();
-                let first = ui.strong(catalog.text(166));
-                let upstream = ui.strong(catalog.text(167));
-                let details = ui.strong(catalog.text(168));
+                let first = ui.label(crate::theme::text(catalog.text(166), 13.0, 620.0));
+                let upstream = ui.label(crate::theme::text(catalog.text(167), 13.0, 620.0));
+                let details = ui.label(crate::theme::text(catalog.text(168), 13.0, 620.0));
                 ui.end_row();
                 for component in components() {
                     row_dividers.push(ui.cursor().top());
@@ -361,7 +380,7 @@ fn show_components(ui: &mut Ui, catalog: &Catalog, inset: f32) -> TableLayout {
     let border = egui::Rect::from_x_y_ranges(body.x_range().expand(COLUMN_SPACING * 0.5), rows);
     let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
     ui.painter()
-        .rect_stroke(border, 0.0, stroke, egui::StrokeKind::Inside);
+        .rect_stroke(border, 8, stroke, egui::StrokeKind::Inside);
     for column in [upstream, details] {
         ui.painter()
             .vline(border.left() + column, border.y_range(), stroke);

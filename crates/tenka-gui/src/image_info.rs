@@ -93,53 +93,56 @@ impl ImageInfo {
         }
 
         let available_height = context.content_rect().height() - 40.0;
-        let dialog = egui::Modal::new(egui::Id::unique("image_details")).show(context, |ui| {
-            ui.set_width(470.0);
-            let top = ui.next_widget_position().y;
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::close(ui, catalog.text(142)).clicked() {
-                        ui.close_kind(egui::UiKind::Modal);
-                    }
-                });
-            });
-            let mut open_viewer = false;
-            match &self.details {
-                Some(Ok(details)) => {
-                    open_viewer = show_properties(
-                        ui,
-                        catalog,
-                        path,
-                        details,
-                        self.preview.as_ref(),
-                        (available_height - 265.0).clamp(60.0, 225.0),
-                    );
-                    if let Some(error) = &self.viewer_failure {
-                        show_error(ui, catalog, error);
-                    }
-                    ui.separator();
-                    let exif_height =
-                        (available_height - (ui.next_widget_position().y - top) - 30.0).max(48.0);
-                    egui::CollapsingHeader::new(catalog.text(191))
-                        .id_salt(path)
-                        .show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .max_height(exif_height)
-                                .show(ui, |ui| {
-                                    show_exif(ui, catalog, details.image.as_ref().ok());
-                                });
-                        });
-                }
-                Some(Err(error)) => show_error(ui, catalog, error),
-                None => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(catalog.text(195));
+        let dialog =
+            crate::theme::modal(context, egui::Id::unique("image_details")).show(context, |ui| {
+                ui.set_width(470.0);
+                let top = ui.next_widget_position().y;
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icons::close(ui, catalog.text(142)).clicked() {
+                            ui.close_kind(egui::UiKind::Modal);
+                        }
                     });
+                });
+                let mut open_viewer = false;
+                match &self.details {
+                    Some(Ok(details)) => {
+                        open_viewer = show_properties(
+                            ui,
+                            catalog,
+                            path,
+                            details,
+                            self.preview.as_ref(),
+                            (available_height - 344.0).clamp(50.0, 225.0),
+                        );
+                        if let Some(error) = &self.viewer_failure {
+                            show_error(ui, catalog, error);
+                        }
+                        ui.separator();
+                        let exif_height =
+                            (available_height - (ui.next_widget_position().y - top) - 30.0)
+                                .max(48.0);
+                        egui::CollapsingHeader::new(catalog.text(191))
+                            .id_salt(path)
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical().max_height(exif_height).show(
+                                    ui,
+                                    |ui| {
+                                        show_exif(ui, catalog, details.image.as_ref().ok());
+                                    },
+                                );
+                            });
+                    }
+                    Some(Err(error)) => show_error(ui, catalog, error),
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().color(crate::theme::CONVERT_ACCENT));
+                            ui.label(catalog.text(195));
+                        });
+                    }
                 }
-            }
-            open_viewer
-        });
+                open_viewer
+            });
         if dialog.inner {
             self.viewer_request = Some(jobs::open_image(context, path.to_owned()));
             self.viewer_failure = None;
@@ -192,6 +195,7 @@ fn show_properties(
             if let Some(preview) = preview {
                 ui.add(
                     egui::Image::new(preview)
+                        .corner_radius(9)
                         .max_height(preview_height)
                         .max_width(410.0)
                         .sense(egui::Sense::click()),
@@ -220,7 +224,7 @@ fn show_properties(
         .num_columns(2)
         .max_col_width(320.0)
         .show(ui, |ui| {
-            ui.strong(catalog.text(185));
+            ui.label(crate::theme::text(catalog.text(185), 13.0, 570.0));
             ui.add(egui::Label::new(display_name(ui, path)).truncate())
                 .on_hover_text(display_path(ui, path));
             ui.end_row();
@@ -232,7 +236,7 @@ fn show_properties(
                 (189, created),
                 (190, modified),
             ] {
-                ui.strong(catalog.text(label));
+                ui.label(crate::theme::text(catalog.text(label), 13.0, 570.0));
                 ui.label(value.as_deref().unwrap_or("—"));
                 ui.end_row();
             }

@@ -8,7 +8,9 @@
 - `crates/tenka-core/src/runner.rs` checks cancellation between libjxl parallel batches.
 - `crates/tenka-core/src/jxl_header.rs` validates JPEG XL dimensions, bit depth, and animation before decoding files for comparison.
 - `crates/tenka-gui/src/main.rs` selects the channel identity, restores conversion and layout preferences, and coordinates the conversion queue and background jobs.
-- `crates/tenka-gui/src/workspace.rs` lays out the header, drop zone and resizable settings panel with conversion controls and queue totals.
+- `crates/tenka-gui/src/workspace.rs` lays out the main window, conversion controls and queue totals, and shares the drop zone and buttons with comparison.
+- `crates/tenka-gui/src/chrome.rs` draws the shared title bar, handles window controls and starts native move and resize gestures.
+- `crates/tenka-gui/src/segments.rs` renders and animates the format, conversion mode and comparison selectors.
 - `crates/tenka-gui/src/queue.rs` draws the visible file rows, sizes, statuses and actions and manages the queue column divider.
 - `crates/tenka-gui/src/thumbnails.rs` loads previews for visible rows on a background thread and bounds the texture cache.
 - `crates/tenka-gui/src/cli.rs` runs headless file and folder conversions and writes JSON progress and reports.
@@ -20,9 +22,9 @@
 - `crates/tenka-gui/src/estimate.rs` estimates remaining batch time from input byte sizes, pixel counts, and recent conversion timings.
 - `crates/tenka-gui/src/summary.rs` accumulates conversion counts, saved output sizes, and active time across pause and resume.
 - `crates/tenka-gui/src/comparison_layout.rs` stores divider positions per image count and bounds dragging for the comparison grid. Each channel merges updated grids under a lock in its separate comparison storage and imports existing layouts from eframe.
-- `crates/tenka-gui/src/comparison.rs` runs the comparison window and synchronizes zoom and pan between full-resolution images.
+- `crates/tenka-gui/src/comparison.rs` runs the split and side-by-side comparison views, aligns captions and synchronizes zoom and pan between full-resolution images.
 - `crates/tenka-gui/src/language.rs` loads the English and Russian catalogs from `languages/`.
-- `crates/tenka-gui/src/theme.rs` selects the heading font, applies app colors and follows system appearance through the Linux settings portal for both windows.
+- `crates/tenka-gui/src/theme.rs` loads the bundled Golos Text typeface with system fallbacks, styles dialogs and controls and follows system appearance through the Linux settings portal for both windows.
 - `crates/tenka-gui/src/window_icon.rs` provides desktop icon metadata for standalone AppImages on Wayland and cleans up stale shadow launchers when an installed launcher exists.
 - `crates/tenka-gui/src/icons.rs` draws action icons and the empty queue illustration.
 - `crates/tenka-gui/src/file_drop.rs` reads dropped file paths from egui for both windows.

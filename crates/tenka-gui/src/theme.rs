@@ -1,57 +1,120 @@
 use std::sync::mpsc::{self, Receiver};
 
 use eframe::egui::{
-    Color32, Context, FontData, FontDefinitions, FontFamily, Theme, ThemePreference, Ui,
+    self, Color32, Context, FontData, FontDefinitions, FontFamily, FontId, RichText, Stroke,
+    TextStyle, Theme, ThemePreference, Ui,
 };
-use fontique::{Collection, FontWeight, GenericFamily};
+
+const GOLOS: &[u8] = include_bytes!("../../../assets/fonts/GolosText.ttf");
+
+pub(crate) fn medium() -> FontFamily {
+    FontFamily::Name("Golos Medium".into())
+}
 
 pub(crate) fn heading() -> FontFamily {
-    FontFamily::Name("Tenka heading".into())
+    FontFamily::Name("Golos Semibold".into())
+}
+
+pub(crate) fn text(value: impl Into<String>, size: f32, weight: f32) -> RichText {
+    RichText::new(value)
+        .size(size)
+        .variation(b"wght", weight)
+        .extra_letter_spacing(-0.2)
 }
 
 pub(crate) fn install_fonts(context: &Context) {
-    static FONTS: std::sync::OnceLock<FontDefinitions> = std::sync::OnceLock::new();
-    let definitions = FONTS.get_or_init(|| {
-        let mut fonts = FontDefinitions::default();
-        let mut headings = fonts.families[&FontFamily::Proportional].clone();
-        let mut system = Collection::default();
-        let families: Vec<_> = system.generic_families(GenericFamily::SansSerif).collect();
-        let bold = families.into_iter().find_map(|id| {
-            let family = system.family(id)?;
-            let face = family.match_font(
-                Default::default(),
-                Default::default(),
-                FontWeight::BOLD,
-                false,
-            )?;
-            let (bytes, _) = face.load(None)?.into_raw_parts();
-            Some(FontData::from_blob(bytes, face.index()))
+    let mut fonts = FontDefinitions::default();
+    let fallbacks = fonts.families[&FontFamily::Proportional].clone();
+    let face = FontData::from_static(GOLOS);
+    for (family, weight) in [
+        (FontFamily::Proportional, 400.0),
+        (medium(), 500.0),
+        (heading(), 600.0),
+    ] {
+        let mut data = face.clone();
+        data.tweak.coords.push(b"wght", weight);
+        let name = format!("Golos Text {weight}");
+        fonts.font_data.insert(name.clone(), data.into());
+        let mut chain = fallbacks.clone();
+        chain.insert(0, name);
+        fonts.families.insert(family, chain);
+    }
+    context.set_fonts(fonts);
+    for theme in [Theme::Light, Theme::Dark] {
+        context.style_mut_of(theme, |style| {
+            style
+                .text_styles
+                .insert(TextStyle::Heading, FontId::new(18.0, heading()));
+            style
+                .text_styles
+                .insert(TextStyle::Button, FontId::new(13.5, medium()));
+            style
+                .text_styles
+                .insert(TextStyle::Small, FontId::proportional(12.0));
+            let p = crate::workspace::Palette::for_dark(theme == Theme::Dark);
+            let v = &mut style.visuals;
+            v.window_corner_radius = 15.into();
+            v.menu_corner_radius = 10.into();
+            v.window_fill = p.surface;
+            v.panel_fill = p.surface;
+            v.error_fg_color = if theme == Theme::Dark {
+                Color32::from_rgb(255, 154, 151)
+            } else {
+                Color32::from_rgb(173, 50, 60)
+            };
+            v.window_shadow = egui::Shadow {
+                offset: [0, 8],
+                blur: 32,
+                spread: 0,
+                color: Color32::from_black_alpha(46),
+            };
+            v.popup_shadow = egui::Shadow {
+                offset: [0, 4],
+                blur: 16,
+                spread: 0,
+                color: Color32::from_black_alpha(28),
+            };
+            v.window_stroke = Stroke::new(1.0, p.line);
+            v.widgets.noninteractive.bg_stroke = v.window_stroke;
+            v.widgets.noninteractive.fg_stroke.color = p.ink;
+            v.widgets.inactive.weak_bg_fill = p.subtle;
+            v.widgets.hovered.weak_bg_fill = p.subtle;
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.line);
+            v.widgets.active.bg_stroke = Stroke::new(1.0, CONVERT_ACCENT);
+            v.widgets.hovered.expansion = 0.0;
+            v.widgets.active.expansion = 0.0;
+            for widget in [
+                &mut v.widgets.inactive,
+                &mut v.widgets.hovered,
+                &mut v.widgets.active,
+            ] {
+                widget.corner_radius = 7.into();
+            }
+            style.spacing.menu_margin = 7.into();
+            style.spacing.window_margin = 16.into();
         });
-        if let Some(data) = bold {
-            fonts.font_data.insert("System Bold".into(), data.into());
-            headings.insert(0, "System Bold".into());
-        }
-        fonts.families.insert(heading(), headings);
-        fonts
-    });
-    context.set_fonts(definitions.clone());
+    }
+}
+
+pub(crate) fn modal(context: &Context, id: egui::Id) -> egui::Modal {
+    egui::Modal::new(id)
+        .frame(egui::Frame::window(&context.global_style()))
+        .backdrop_color(Color32::from_rgba_unmultiplied(11, 22, 38, 89))
 }
 
 pub(crate) const CONVERT_ACCENT: Color32 = Color32::from_rgb(250, 146, 56);
-pub(crate) const ACCENT_TEXT: Color32 = Color32::from_gray(25);
+pub(crate) const ACCENT_TEXT: Color32 = Color32::from_rgb(41, 26, 13);
 
 pub(crate) fn apply_light_text_contrast(context: &Context) {
     context.style_mut_of(Theme::Light, |style| {
-        style.visuals.override_text_color = Some(ACCENT_TEXT);
+        style.visuals.override_text_color = Some(crate::workspace::Palette::for_dark(false).ink);
         style.visuals.weak_text_color = Some(Color32::from_gray(77));
     });
 }
 
 pub(crate) fn accent_selection(ui: &mut Ui) {
     let visuals = ui.visuals_mut();
-    if visuals.dark_mode {
-        visuals.override_text_color = None;
-    }
+    visuals.override_text_color = None;
     visuals.selection.bg_fill = CONVERT_ACCENT;
     visuals.selection.stroke.color = ACCENT_TEXT;
 }

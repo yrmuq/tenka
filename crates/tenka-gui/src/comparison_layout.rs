@@ -1,4 +1,5 @@
-use eframe::egui::{self, Rect, Sense, Ui, pos2, vec2};
+use crate::{theme, workspace::Palette};
+use eframe::egui::{self, Color32, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
@@ -126,7 +127,14 @@ impl Layout {
         cells
     }
 
-    pub(super) fn handles(&mut self, ui: &mut Ui, area: Rect, cells: &[Rect]) {
+    pub(super) fn handles(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        cells: &[Rect],
+        split: bool,
+        hint: &str,
+    ) {
         let count = cells.len();
         let rows = super::comparison::row_count(count);
         let mut offset = 0;
@@ -158,19 +166,68 @@ impl Layout {
                 } else {
                     continue;
                 };
-                let response = ui
-                    .interact(
-                        hit,
-                        ui.scope_id().with(("divider", count, axis, index)),
+                let id = ui.scope_id().with(("divider", count, axis, index));
+                let mut response = ui.interact(hit, id, Sense::drag());
+                let grip = split
+                    && hit.width().max(hit.height()) > 60.0
+                    && cell.width().min(cell.height()) >= 40.0;
+                let center = if axis == 0 {
+                    cell.center_top()
+                } else {
+                    cell.left_center()
+                };
+                if grip {
+                    response |= ui.interact(
+                        Rect::from_center_size(center, Vec2::splat(30.0)),
+                        id.with("grip"),
                         Sense::drag(),
-                    )
-                    .on_hover_cursor(cursor);
-                if response.hovered() || response.dragged() {
-                    ui.painter().rect_filled(
-                        hit,
-                        0,
-                        ui.visuals().selection.bg_fill.gamma_multiply(0.55),
                     );
+                }
+                let response = response
+                    .on_hover_and_drag_cursor(cursor)
+                    .on_hover_text(hint);
+                let active = ui
+                    .ctx()
+                    .animate_bool_responsive(id, response.hovered() || response.dragged());
+                let tangent = if axis == 0 { Vec2::X } else { Vec2::Y };
+                let normal = if axis == 0 { Vec2::Y } else { Vec2::X };
+                let span = tangent * hit.size() * 0.5;
+                let line = [hit.center() - span, hit.center() + span];
+                let painter = ui.painter_at(area);
+                if split {
+                    painter.line_segment(line, Stroke::new(3.0, Color32::from_black_alpha(95)));
+                    painter.line_segment(
+                        line,
+                        Stroke::new(
+                            1.5,
+                            Color32::WHITE.lerp_to_gamma(theme::CONVERT_ACCENT, active),
+                        ),
+                    );
+                    if grip {
+                        let radius = 13.0 + 1.5 * active;
+                        painter.circle(
+                            center,
+                            radius,
+                            Color32::WHITE.lerp_to_gamma(theme::CONVERT_ACCENT, active),
+                            Stroke::new(1.0, Color32::from_black_alpha(45)),
+                        );
+                        for side in [-1.0, 1.0] {
+                            let tip = center + normal * side * 6.0;
+                            let start = center + normal * side * 3.0;
+                            painter.line(
+                                vec![start - tangent * 3.0, tip, start + tangent * 3.0],
+                                Stroke::new(1.6, theme::ACCENT_TEXT),
+                            );
+                        }
+                    }
+                } else {
+                    let p = Palette::new(ui);
+                    let color = p.muted.lerp_to_gamma(theme::CONVERT_ACCENT, active);
+                    painter
+                        .line_segment(line, Stroke::new(1.0, p.line.lerp_to_gamma(color, active)));
+                    let offset = tangent * (span.length() * 0.5).min(12.0);
+                    painter
+                        .line_segment([center - offset, center + offset], Stroke::new(2.5, color));
                 }
                 if length > 0.0 && response.dragged() {
                     let grid = self.grids.entry(count).or_default();
@@ -280,7 +337,7 @@ mod tests {
                             for (i, &cell) in cells.iter().enumerate() {
                                 ui.interact(cell, ui.scope_id().with(i), Sense::drag());
                             }
-                            layout.handles(ui, area, &cells);
+                            layout.handles(ui, area, &cells, true, "Drag");
                         },
                     );
                 };

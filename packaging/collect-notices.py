@@ -25,6 +25,11 @@ vendored = {
 font_notices = {"Hack-Regular.txt", "OFL.txt", "UFL.txt", "egui-icons.txt", "emoji-icon-font-mit-license.txt"}
 missing_fonts = font_notices.copy()
 
+golos_notice = Path(metadata["workspace_root"]) / "assets/fonts/OFL.txt"
+if not golos_notice.is_file() or not golos_notice.stat().st_size:
+    sys.exit("[E255] Missing bundled font notices: Golos Text")
+print(f"## Golos Text (OFL-1.1)\n\n{golos_notice.read_text(encoding='utf-8')}\n")
+
 while queue:
     current = queue.pop()
     if current in visited:

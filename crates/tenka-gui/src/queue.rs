@@ -8,7 +8,7 @@ use eframe::egui::{
 use crate::{
     Catalog, Conversion, QueueEntry, Status, Tenka, display_name, display_path,
     icons::{self, Glyph},
-    jobs,
+    jobs, theme,
     workspace::{Palette, divider, label, line},
 };
 
@@ -46,6 +46,13 @@ impl Columns {
         let (source, right) = row.split_left_right_at_x(row.left() + self.split);
         let (file, original) = source.split_left_right_at_x(source.right() - self.original);
         let (output, actions) = right.split_left_right_at_x(row.right() - self.actions);
+        let inset = if self.compact {
+            0.0
+        } else {
+            (output.width() - 185.0).clamp(0.0, 20.0)
+        };
+        let original = original.with_min_x(original.left() + inset);
+        let output = output.with_min_x(output.left() + inset);
         [file, original, output, actions]
     }
 }
@@ -86,7 +93,7 @@ impl Tenka {
             label(
                 ui,
                 area.with_min_x(area.left() + inset),
-                RichText::new(self.label(title)).color(p.muted).size(13.0),
+                theme::text(self.label(title), 13.0, 470.0).color(p.muted),
             );
         }
         let mut action = None;
@@ -119,8 +126,13 @@ impl Tenka {
                 }
                 let mut row_ui = ui.new_child(UiBuilder::new().id_salt(index).max_rect(row));
                 let ui = &mut row_ui;
-                if ui.rect_contains_pointer(row) {
-                    ui.painter().rect_filled(row, 6, p.panel);
+                let hovered = ui.rect_contains_pointer(row);
+                let highlight = ui
+                    .ctx()
+                    .animate_bool_responsive(ui.scope_id().with("row_hover"), hovered);
+                if highlight > 0.0 {
+                    ui.painter()
+                        .rect_filled(row, 8, p.panel.gamma_multiply(highlight));
                 }
                 let [file, original, output, buttons] = columns.cells(row);
                 let entry = &self.queue[index];
@@ -176,9 +188,8 @@ impl Tenka {
                 label(
                     ui,
                     original.shrink2(vec2(6.0, 0.0)),
-                    RichText::new(&before)
-                        .size(if columns.compact { 12.5 } else { 14.0 })
-                        .color(p.muted),
+                    theme::text(&before, if columns.compact { 12.5 } else { 14.0 }, 450.0)
+                        .color(p.secondary),
                 )
                 .on_hover_text(before);
                 if let Some(output) = output_cell(ui, output, &entry.status, &self.catalog) {
@@ -307,10 +318,12 @@ fn file_label(
     label(
         ui,
         line(area, y, 22.0),
-        RichText::new(display_name(ui, path))
-            .size(if area.width() < 125.0 { 13.0 } else { 14.5 })
-            .family(crate::theme::heading())
-            .color(p.ink),
+        theme::text(
+            display_name(ui, path),
+            if area.width() < 125.0 { 13.0 } else { 15.0 },
+            590.0,
+        )
+        .color(p.ink),
     )
     .on_hover_text(display_path(ui, path));
     if let Some(text) = sub {
@@ -325,7 +338,7 @@ fn file_label(
         label(
             ui,
             line(area, center + 2.0, 20.0),
-            RichText::new(text).size(12.5).color(color),
+            theme::text(text, 13.0, 400.0).color(color),
         )
         .on_hover_text(hint);
     }
@@ -342,7 +355,7 @@ fn output_cell(ui: &mut Ui, area: Rect, status: &Status, catalog: &Catalog) -> O
         } else {
             p.success
         };
-        let stacked = area.width() < 166.0;
+        let stacked = area.width() < 170.0;
         if stacked {
             origin.y -= 12.0;
         }
@@ -351,7 +364,7 @@ fn output_cell(ui: &mut Ui, area: Rect, status: &Status, catalog: &Catalog) -> O
             if stacked {
                 pos2(area.left() + 19.0, area.center().y + 2.0)
             } else {
-                pos2(area.left() + 111.0, origin.y - 12.0)
+                pos2(area.left() + 116.0, origin.y - 12.0)
             },
             vec2(54.0, 24.0),
         );
@@ -371,9 +384,12 @@ fn output_cell(ui: &mut Ui, area: Rect, status: &Status, catalog: &Catalog) -> O
         let response = child
             .add(
                 Label::new(
-                    RichText::new(catalog.file_size(result.bytes as u64))
-                        .size(if stacked { 12.5 } else { 14.0 })
-                        .color(p.ink),
+                    theme::text(
+                        catalog.file_size(result.bytes as u64),
+                        if stacked { 12.5 } else { 14.0 },
+                        500.0,
+                    )
+                    .color(p.ink),
                 )
                 .truncate()
                 .sense(Sense::click()),
@@ -400,7 +416,7 @@ fn output_cell(ui: &mut Ui, area: Rect, status: &Status, catalog: &Catalog) -> O
         );
         let change = ui.place(
             badge,
-            Label::new(RichText::new(size_change(result)).size(13.0).color(color)).truncate(),
+            Label::new(theme::text(size_change(result), 13.0, 600.0).color(color)).truncate(),
         );
         if growth {
             change.on_hover_text(catalog.text(129));
@@ -420,7 +436,7 @@ fn output_cell(ui: &mut Ui, area: Rect, status: &Status, catalog: &Catalog) -> O
         if matches!(status, Status::Running) {
             ui.place(
                 Rect::from_center_size(origin, vec2(16.0, 16.0)),
-                egui::Spinner::new().size(15.0),
+                egui::Spinner::new().size(15.0).color(theme::CONVERT_ACCENT),
             );
         } else {
             icons::draw(ui, origin, Glyph::Clock, color);
@@ -434,7 +450,7 @@ fn output_cell(ui: &mut Ui, area: Rect, status: &Status, catalog: &Catalog) -> O
     label(
         ui,
         text,
-        RichText::new(catalog.text(id)).size(13.0).color(color),
+        theme::text(catalog.text(id), 13.0, 430.0).color(color),
     )
     .on_hover_text(hint);
     None
