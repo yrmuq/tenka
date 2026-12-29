@@ -299,7 +299,7 @@ impl Comparison {
         } else {
             self.content(ui, content, edge, short);
         }
-        chrome::resize_edges(ui, area, None);
+        chrome::window_edges(ui, area, None);
     }
 
     fn content(&mut self, ui: &mut Ui, content: Rect, edge: f32, short: bool) {

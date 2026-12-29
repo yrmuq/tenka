@@ -9,7 +9,7 @@
 - `crates/tenka-core/src/jxl_header.rs` validates JPEG XL dimensions, bit depth, and animation before decoding files for comparison.
 - `crates/tenka-gui/src/main.rs` selects the channel identity, restores conversion and layout preferences, and coordinates the conversion queue and background jobs.
 - `crates/tenka-gui/src/workspace.rs` lays out the main window, conversion controls and queue totals, shares the drop zone and buttons with comparison, and styles the animated popups for Add, queue actions and conversion errors.
-- `crates/tenka-gui/src/chrome.rs` draws the shared title bar, handles window controls and starts native move and resize gestures.
+- `crates/tenka-gui/src/chrome.rs` draws the title bar and outer border of both windows, defines the corner radius shared with dialogs, and handles window controls and native move and resize gestures.
 - `crates/tenka-gui/src/window_shape.rs` clips rounded windows on X11 desktops without compositing.
 - `crates/tenka-gui/src/segments.rs` renders and animates the format, conversion mode and comparison selectors.
 - `crates/tenka-gui/src/queue.rs` draws the visible file rows, sizes, statuses and actions and manages the queue column divider.

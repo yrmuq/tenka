@@ -53,7 +53,7 @@ pub(crate) fn install_fonts(context: &Context) {
                 .insert(TextStyle::Small, FontId::proportional(12.0));
             let p = crate::workspace::Palette::for_dark(theme == Theme::Dark);
             let v = &mut style.visuals;
-            v.window_corner_radius = 15.into();
+            v.window_corner_radius = crate::chrome::CORNER_RADIUS.into();
             v.menu_corner_radius = 10.into();
             v.window_fill = p.surface;
             v.panel_fill = p.surface;

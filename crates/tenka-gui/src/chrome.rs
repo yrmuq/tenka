@@ -182,12 +182,24 @@ pub(crate) fn title_bar(
     area.with_max_x(area.right() - 128.0)
 }
 
-/// Register the edges last, above any full-bleed image or title bar.
-pub(crate) fn resize_edges(ui: &mut Ui, area: Rect, window: Option<&WindowSize>) {
+/// Finish the window above its content, including the sidebar and title bar.
+pub(crate) fn window_edges(ui: &mut Ui, area: Rect, window: Option<&WindowSize>) {
     use CursorIcon::*;
     use ResizeDirection::*;
 
-    if window.is_some_and(|window| !window.resizable()) || fills_screen(ui.ctx()) {
+    if fills_screen(ui.ctx()) {
+        return;
+    }
+
+    // The X11 mask clips the background, but the stroke still needs the full radius.
+    ui.painter().rect_stroke(
+        area,
+        CORNER_RADIUS,
+        ui.visuals().window_stroke(),
+        StrokeKind::Inside,
+    );
+
+    if window.is_some_and(|window| !window.resizable()) {
         return;
     }
     const EDGE: f32 = 6.0;
@@ -223,6 +235,51 @@ mod tests {
     };
     use eframe::egui::{Context, Event, RawInput, ViewportId};
 
+    #[test]
+    fn both_windows_match_dialog_borders_and_drop_them_while_filling_the_screen() {
+        use eframe::egui::{CornerRadius, Frame, Shape, Theme};
+
+        let context = Context::default();
+        theme::install_fonts(&context);
+        let locked = WindowSize::new();
+        assert!(!locked.resizable());
+        let area = Rect::from_min_size(Pos2::ZERO, DEFAULT_SIZE);
+        for appearance in [Theme::Light, Theme::Dark] {
+            context.set_theme(appearance);
+            let stroke = Stroke::new(1.0, Palette::for_dark(appearance == Theme::Dark).line);
+            for window in [Some(&locked), None] {
+                for (maximized, fullscreen) in
+                    [(false, false), (true, false), (false, true), (false, false)]
+                {
+                    let mut input = RawInput {
+                        screen_rect: Some(area),
+                        ..Default::default()
+                    };
+                    let viewport = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+                    viewport.maximized = Some(maximized);
+                    viewport.fullscreen = Some(fullscreen);
+                    let output = render_ui(&context, input, |ui| {
+                        let dialog = Frame::window(ui.style());
+                        assert_eq!(dialog.corner_radius, CornerRadius::same(16));
+                        assert_eq!(dialog.stroke, stroke);
+                        window_edges(ui, area, window);
+                    });
+                    let mut borders = output.shapes.iter().filter_map(|s| match &s.shape {
+                        Shape::Rect(r) if r.rect == area && r.stroke.width > 0.0 => Some(r),
+                        _ => None,
+                    });
+                    if !maximized && !fullscreen {
+                        let border = borders.next().expect("missing window border");
+                        assert_eq!(border.corner_radius, CornerRadius::same(16));
+                        assert_eq!(border.stroke, stroke);
+                        assert_eq!(border.stroke_kind, StrokeKind::Inside);
+                    }
+                    assert!(borders.next().is_none());
+                }
+            }
+        }
+    }
+
     fn frame(
         context: &Context,
         mut window: Option<&mut WindowSize>,
@@ -245,7 +302,7 @@ mod tests {
                 size.update(ui.ctx());
             }
             title_bar(ui, area.with_max_y(66.0), &catalog, window.as_deref_mut());
-            resize_edges(ui, area, window.as_deref());
+            window_edges(ui, area, window.as_deref());
         });
         output.viewport_output[&ViewportId::ROOT].commands.clone()
     }
@@ -305,7 +362,7 @@ mod tests {
             };
             render_ui(&context, input, |ui| {
                 title_bar(ui, area.with_max_y(66.0), &catalog, None);
-                resize_edges(ui, area, None);
+                window_edges(ui, area, None);
             })
         };
         draw(vec![]);

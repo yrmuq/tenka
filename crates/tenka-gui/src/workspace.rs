@@ -393,7 +393,7 @@ impl Tenka {
         }
         ui.painter()
             .hline(area.x_range(), header.bottom(), Stroke::new(1.0, p.line));
-        crate::chrome::resize_edges(ui, area, Some(&self.window_size));
+        crate::chrome::window_edges(ui, area, Some(&self.window_size));
     }
 
     fn workspace(&mut self, ui: &mut Ui, area: Rect) {
