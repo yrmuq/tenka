@@ -40,15 +40,15 @@ impl Palette {
             Color32::from_rgb(r, g, b)
         };
         Self {
-            surface: color(0xffffff, 0x191e26),
-            panel: color(0xf7f8fa, 0x202731),
-            subtle: color(0xe9ecf0, 0x303a47),
-            line: color(0xe4e6e9, 0x374150),
-            ink: color(0x1b2837, 0xeff3fa),
-            muted: color(0x626e80, 0xabb9cb),
-            secondary: color(0x455260, 0xc3cfdd),
-            success: color(0x157553, 0x74ddb1),
-            badge: color(0xe4f6ed, 0x203f39),
+            surface: color(0xeceeef, 0x242527),
+            panel: color(0xe1e3e6, 0x2c2d2f),
+            subtle: color(0xd3d6da, 0x3b3c3f),
+            line: color(0xc9cdd2, 0x46474a),
+            ink: color(0x21252b, 0xf2f2f3),
+            muted: color(0x525962, 0xb9b9be),
+            secondary: color(0x41464d, 0xd0d0d3),
+            success: color(0x116346, 0x80dbb2),
+            badge: color(0xd2e9dd, 0x254137),
         }
     }
 }
@@ -169,6 +169,16 @@ pub(super) fn action(ui: &mut Ui, area: Rect, kind: Action, name: &str, enabled:
         } else {
             Stroke::NONE
         };
+        // egui offsets the content for each state's stroke before applying button overrides.
+        let widgets = &mut ui.visuals_mut().widgets;
+        for state in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+        ] {
+            state.bg_stroke = border;
+            state.expansion = 0.0;
+        }
         let widget = Button::new(atoms)
             .gap(if matches!(kind, Action::Convert) {
                 14.0
@@ -178,7 +188,6 @@ pub(super) fn action(ui: &mut Ui, area: Rect, kind: Action, name: &str, enabled:
             .truncate()
             .min_size(area.size())
             .fill(fill)
-            .stroke(border)
             .corner_radius(10)
             .atom_ui(ui);
         for (glyph, slot) in [(left, before), (right, after)] {
@@ -207,6 +216,31 @@ pub(super) fn action(ui: &mut Ui, area: Rect, kind: Action, name: &str, enabled:
         }
         response
     })
+}
+
+fn add_menu_item(ui: &mut Ui, icon: Glyph, name: &str) -> Response {
+    let p = Palette::new(ui);
+    let slot = IdSalt::new("icon");
+    let mut atoms = Atoms::new(theme::text(name, 14.0, 520.0).color(p.ink));
+    atoms.push_left(Atom::custom(slot, vec2(18.0, 18.0)));
+    let background = ui.painter().add(egui::Shape::Noop);
+    let row = Button::new(atoms)
+        .gap(11.0)
+        .min_size(vec2(194.0, 40.0))
+        .fill(Color32::TRANSPARENT)
+        .atom_ui(ui);
+    let active = row.response.hovered() || row.response.has_focus();
+    let hover = ui
+        .ctx()
+        .animate_bool_responsive(row.response.id.with("hover"), active);
+    ui.painter().set(
+        background,
+        egui::Shape::rect_filled(row.response.rect, 8, p.subtle.gamma_multiply(hover)),
+    );
+    if let Some(rect) = row.rect(slot) {
+        icons::draw(ui, rect.center(), icon, theme::CONVERT_ACCENT);
+    }
+    row.response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 pub(super) fn drop_target(
@@ -291,7 +325,8 @@ impl Tenka {
         let p = Palette::new(ui);
         let top = if area.height() < 610.0 { 50.0 } else { 66.0 };
         let (header, content) = area.split_top_bottom_at_y(area.top() + top);
-        ui.painter().rect_filled(area, 0, p.surface);
+        ui.painter()
+            .rect_filled(area, crate::chrome::corner_radius(ui.ctx()), p.surface);
         self.header(ui, header);
         let minimum = crate::window_size::MIN_SIZE - vec2(0.0, top);
         if content.width() < minimum.x || content.height() < minimum.y {
@@ -318,7 +353,12 @@ impl Tenka {
         let max_width = (area.width() - MIN_QUEUE).clamp(MIN_SIDEBAR, 480.0);
         let width = self.sidebar_width.clamp(MIN_SIDEBAR, max_width);
         let (left, right) = area.split_left_right_at_x(area.right() - width);
-        ui.painter().rect_filled(right, 0, p.panel);
+        let corners = egui::CornerRadius {
+            se: crate::chrome::corner_radius(ui.ctx()),
+            ..Default::default()
+        };
+        ui.painter()
+            .rect_filled(right.intersect(ui.clip_rect()), corners, p.panel);
         self.settings(ui, right);
         self.files(ui, left);
         let delta = divider(ui, right.with_max_x(right.left()), "sidebar", true);
@@ -503,6 +543,40 @@ impl Tenka {
         }
     }
 
+    fn show_add_menu(&mut self, button: &Response) {
+        let frame = egui::Frame::popup(&button.ctx.global_style())
+            .inner_margin(6)
+            .corner_radius(13);
+        egui::Popup::menu(button)
+            .align(egui::RectAlign::BOTTOM_END)
+            .accessible_name(self.label(150))
+            .gap(7.0)
+            .frame(frame)
+            .show(|ui| {
+                if !button.enabled() {
+                    ui.close();
+                    return;
+                }
+                ui.spacing_mut().button_padding = vec2(12.0, 0.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if add_menu_item(ui, Glyph::Photo, self.label(151)).clicked() {
+                    self.pick_images(ui.ctx());
+                    ui.close();
+                } else if add_menu_item(ui, Glyph::Folder, self.label(144)).clicked() {
+                    self.add_dialog = Some(crate::jobs::pick_folder_paths(ui.ctx()));
+                    ui.close();
+                }
+            });
+    }
+
+    fn pick_images(&mut self, context: &egui::Context) {
+        self.add_dialog = Some(crate::jobs::pick_images(
+            context,
+            self.label(65).into(),
+            crate::jobs::IMAGE_EXTENSIONS,
+        ));
+    }
+
     fn drop_zone(&mut self, ui: &mut Ui, area: Rect, enabled: bool) {
         let scanning = self.scans_pending != 0;
         if drop_target(
@@ -514,11 +588,7 @@ impl Tenka {
             enabled,
             scanning,
         ) {
-            self.add_dialog = Some(crate::jobs::pick_images(
-                ui.ctx(),
-                self.label(65).into(),
-                crate::jobs::IMAGE_EXTENSIONS,
-            ));
+            self.pick_images(ui.ctx());
         }
     }
 
@@ -554,32 +624,17 @@ impl Tenka {
             line(panel, y + gap, height)
         };
         let format = field(self.label(73), top + if short { 37.0 } else { 61.0 });
-        let mode = field(
-            self.label(110),
-            format.bottom() + if short { 9.0 } else { 24.0 },
-        );
-        let folder = field(
-            self.label(9),
-            mode.bottom() + if short { 9.0 } else { 52.0 },
-        );
+        let spacing = if short { 9.0 } else { 24.0 };
+        let mode = field(self.label(110), format.bottom() + spacing);
+        let folder = field(self.label(9), mode.bottom() + spacing);
         let formats = OutputFormat::ALL.map(|format| (format, format.name(), self.label(73)));
         segments(ui, format, &mut self.format, &formats, !busy);
         let choices = [
             (OptimizationMode::Best, self.label(111), self.label(114)),
             (OptimizationMode::Balance, self.label(112), self.label(115)),
-            (OptimizationMode::Cheap, self.label(113), self.label(116)),
+            (OptimizationMode::Cheap, self.label(113), ""),
         ];
         segments(ui, mode, &mut self.mode, &choices, !busy);
-        if !short {
-            let hint = choices
-                .iter()
-                .find(|(value, ..)| self.mode == *value)
-                .unwrap()
-                .2;
-            let mut hint_ui =
-                ui.new_child(UiBuilder::new().max_rect(line(panel, mode.bottom() + 7.0, 40.0)));
-            hint_ui.add(Label::new(theme::text(hint, 12.0, 470.0).color(p.muted)).wrap());
-        }
         let picking = self.folder_picker.is_some() || self.add_dialog.is_some();
         let title = self
             .folder
@@ -633,19 +688,13 @@ impl Tenka {
         let p = Palette::new(ui);
         let total = self.queue.len().saturating_sub(self.excluded);
         if self.queue.is_empty() {
-            let mut child =
-                ui.new_child(UiBuilder::new().max_rect(line(area, area.bottom() - 40.0, 40.0)));
-            child.add(
-                Label::new(
-                    theme::text(
-                        self.label(if self.scans_pending > 0 { 149 } else { 279 }),
-                        13.0,
-                        470.0,
-                    )
-                    .color(p.muted),
-                )
-                .wrap(),
-            );
+            if self.scans_pending > 0 {
+                label(
+                    ui,
+                    line(area, area.bottom() - 22.0, 22.0),
+                    theme::text(self.label(149), 13.0, 470.0).color(p.muted),
+                );
+            }
             return;
         }
         let done = total.saturating_sub(self.pending_count());
@@ -730,5 +779,42 @@ impl Tenka {
             .on_hover_text(message);
         }
         self.conversion_errors(ui, info.with_min_x(info.right() - 78.0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_label_and_icons_stay_in_place_on_hover() {
+        let context = egui::Context::default();
+        theme::install_fonts(&context);
+        let area = Rect::from_min_size(pos2(24.0, 20.0), vec2(272.0, 44.0));
+        let render = |pointer| {
+            let mut hovered = false;
+            let frame = crate::tests::render_ui(
+                &context,
+                egui::RawInput {
+                    events: vec![egui::Event::PointerMoved(pointer)],
+                    ..Default::default()
+                },
+                |ui| hovered = action(ui, area, Action::Pick, "Choose folder", true).hovered(),
+            );
+            let positions = frame
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(text) => Some(text.pos),
+                    egui::Shape::Path(path) => path.points.first().copied(),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (hovered, positions)
+        };
+        let (idle, before) = render(egui::Pos2::ZERO);
+        let (hovered, after) = render(area.center());
+        assert!(!idle && hovered && before.len() >= 3);
+        assert_eq!(before, after);
     }
 }

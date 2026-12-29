@@ -17,6 +17,8 @@ mod thumbnails;
 mod updates;
 #[cfg(target_os = "linux")]
 mod window_icon;
+#[cfg(target_os = "linux")]
+mod window_shape;
 mod window_size;
 mod workspace;
 
@@ -120,6 +122,7 @@ fn run() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_app_id(APP_ID)
             .with_decorations(false)
+            .with_transparent(true)
             .with_icon(icon),
         window_builder: Some(Box::new(|window| {
             window
@@ -135,7 +138,11 @@ fn run() -> eframe::Result {
     eframe::run_native(
         app_title(false),
         options,
-        Box::new(|context| Ok(Box::new(Tenka::new(context)))),
+        Box::new(|context| {
+            #[cfg(target_os = "linux")]
+            window_shape::install(context);
+            Ok(Box::new(Tenka::new(context)))
+        }),
     )
 }
 
@@ -280,12 +287,6 @@ impl Tenka {
                     .get_mut(&egui::TextStyle::Button)
                     .unwrap()
                     .size = 14.0;
-                style.visuals.selection.bg_fill = if appearance == egui::Theme::Light {
-                    egui::Color32::from_rgb(209, 228, 251)
-                } else {
-                    style.visuals.override_text_color = Some(egui::Color32::from_gray(213));
-                    egui::Color32::from_rgb(31, 68, 108)
-                };
             });
         }
         let mut window_size = WindowSize::new();
@@ -777,27 +778,6 @@ impl Tenka {
         });
     }
 
-    fn show_add_menu(&mut self, button: &egui::Response) {
-        let context = button.ctx.clone();
-        egui::Popup::menu(button).show(|ui| {
-            if self.add_dialog.is_some() {
-                ui.close();
-                return;
-            }
-            if ui.button(self.label(151)).clicked() {
-                ui.close();
-                self.add_dialog = Some(jobs::pick_images(
-                    &context,
-                    self.label(65).into(),
-                    jobs::IMAGE_EXTENSIONS,
-                ));
-            } else if ui.button(self.label(144)).clicked() {
-                ui.close();
-                self.add_dialog = Some(jobs::pick_folder_paths(&context));
-            }
-        });
-    }
-
     fn scan_paths(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
@@ -1053,6 +1033,10 @@ impl Tenka {
 }
 
 impl eframe::App for Tenka {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let context = &ui.ctx().clone();
         self.window_size.update(context);

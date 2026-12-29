@@ -126,8 +126,7 @@ pub(crate) fn segments<T: Copy + Eq>(
                         .corner_radius(7),
                 )
             })
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(hint);
+            .on_hover_cursor(CursorIcon::PointingHand);
         if response.has_focus() || amount > 0.0 {
             let focus = response.has_focus() && !response.hovered();
             let color = if focus {
@@ -141,6 +140,9 @@ pub(crate) fn segments<T: Copy + Eq>(
         if response.clicked() && !current {
             *selected = value;
             ui.ctx().request_repaint();
+        }
+        if !hint.is_empty() {
+            response.on_hover_text(hint);
         }
     }
 }

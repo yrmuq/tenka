@@ -22,6 +22,69 @@ const COLUMN_SPACING: f32 = 18.0;
 const ROW_SPACING: f32 = 9.0;
 const MIN_COLUMN_WIDTH: f32 = 120.0;
 
+#[derive(Clone, Copy)]
+struct DialogPose {
+    scale: f32,
+    opacity: f32,
+}
+
+impl DialogPose {
+    const HIDDEN: Self = Self {
+        scale: 0.82,
+        opacity: 0.0,
+    };
+
+    fn animate(self, opening: bool, t: f32) -> Self {
+        let target = if opening { 1.0 } else { Self::HIDDEN.scale };
+        // Only the scale overshoots. Opacity must never rebound on the way out.
+        let spring = (1.0 - t).powi(2) * (1.0 - 2.9 * t);
+        let opacity = if opening {
+            egui::emath::easing::quadratic_out((t * 1.75).min(1.0))
+        } else {
+            self.opacity * (1.0 - t * t * (3.0 - 2.0 * t))
+        };
+        Self {
+            scale: target + (self.scale - target) * spring,
+            opacity,
+        }
+    }
+
+    fn show_centered_modal<T>(
+        self,
+        context: &Context,
+        id: egui::Id,
+        interactive: bool,
+        contents: impl FnOnce(&mut Ui) -> T,
+    ) -> egui::ModalResponse<T> {
+        let mut modal = crate::theme::modal_with_opacity(context, id, self.opacity);
+        modal.area = modal.area.fade_in(false);
+        let frame = modal.frame.unwrap_or_default();
+        modal.frame(egui::Frame::NONE).show(context, |ui| {
+            // Transform the controls and their hit areas together, leaving the backdrop fixed.
+            let layer = egui::LayerId::new(ui.layer_id().order, id.with("dialog"));
+            let center = context.content_rect().center();
+            let offset = center.to_vec2() * (1.0 - self.scale);
+            context.set_sublayer(ui.layer_id(), layer);
+            context.set_transform_layer(layer, egui::emath::TSTransform::new(offset, self.scale));
+            // Route the scroll wheel to the component list in short windows.
+            if let Some(bounds) = egui::AreaState::load(context, id) {
+                context.memory_mut(|m| m.areas_mut().set_state(layer, bounds));
+            }
+            let panel = egui::UiBuilder::new()
+                .layer_id(layer)
+                .sense(egui::Sense::click_and_drag());
+            ui.scope_builder(panel, |ui| {
+                if !interactive {
+                    ui.disable();
+                }
+                ui.set_opacity(self.opacity);
+                frame.show(ui, contents).inner
+            })
+            .inner
+        })
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct TableLayout {
     width: f32,
@@ -89,6 +152,7 @@ impl LogoTaps {
 #[derive(Default)]
 pub struct About {
     open: bool,
+    transition: Option<(f32, DialogPose)>,
     window_settings_open: bool,
     logo_taps: LogoTaps,
     logo: Option<Logo>,
@@ -103,6 +167,7 @@ impl About {
     }
 
     pub fn open(&mut self) {
+        self.transition = None;
         self.open = true;
     }
 
@@ -121,7 +186,7 @@ impl About {
                 self.status = Some(status);
             }
         }
-        if !self.open {
+        if !self.open && self.transition.is_none() {
             return;
         }
         if self.window_settings_open {
@@ -132,11 +197,25 @@ impl About {
             return;
         }
 
+        let (elapsed, from) = self.transition.unwrap_or((0.0, DialogPose::HIDDEN));
+        let duration = context.global_style().animation_time * if self.open { 1.55 } else { 1.3 };
+        let progress = if duration > 0.0 {
+            (elapsed / duration).min(1.0)
+        } else {
+            1.0
+        };
+        if progress < 1.0 {
+            context.request_repaint();
+        } else if !self.open {
+            self.transition = None;
+            return;
+        }
+        let pose = from.animate(self.open, progress);
         let logo = self.logo.get_or_insert_with(|| Logo::load(context));
         let checking = self.request.is_some();
         let layout = self.table_layout;
         let response =
-            crate::theme::modal(context, egui::Id::unique("about_tenka")).show(context, |ui| {
+            pose.show_centered_modal(context, egui::Id::unique("about_tenka"), self.open, |ui| {
                 ui.set_width(688.0);
                 ui.visuals_mut().hyperlink_color = if ui.visuals().dark_mode {
                     CONVERT_ACCENT
@@ -258,14 +337,21 @@ impl About {
             || (layout.details - measured.details).abs() > 0.5
         {
             self.table_layout = measured;
+            // Measure translated rows before the first visible frame of the animation.
+            context.request_discard("measure About table");
             context.request_repaint();
+        } else if progress < 1.0 && !context.will_discard() {
+            let step = context.input(|input| input.stable_dt.min(1.0 / 30.0));
+            self.transition = Some((elapsed + step, from));
         }
         if check_for_updates {
             self.request = Some(updates::start(context));
         }
-        if response.should_close() {
+        if self.open && response.should_close() {
             self.open = false;
+            self.transition = Some((0.0, pose));
             self.logo_taps = LogoTaps::default();
+            context.request_repaint();
         } else if logo_clicked && self.logo_taps.push(Instant::now()) {
             self.window_settings_open = true;
             context.request_repaint();
@@ -400,6 +486,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn about_bounces_in_both_directions_but_fades_out_monotonically() {
+        let hidden = DialogPose::HIDDEN;
+        let visible = hidden.animate(true, 1.0);
+        assert!(hidden.animate(true, 0.6).scale > visible.scale);
+        assert!(visible.animate(false, 0.6).scale < hidden.scale);
+        for from in [hidden.animate(true, 0.2), visible] {
+            let mut last = from;
+            for tick in 1..=16 {
+                let pose = from.animate(false, tick as f32 / 16.0);
+                assert!(pose.opacity < last.opacity);
+                last = pose;
+            }
+            assert_eq!(last.opacity, 0.0);
+            assert_eq!(last.scale, hidden.scale);
+        }
+    }
+
+    #[test]
     fn attribution_uses_the_readme_links_and_translates_descriptions() {
         let rows = components();
         assert!(rows.iter().any(|row| {
@@ -416,6 +520,7 @@ mod tests {
     #[test]
     fn the_about_header_aligns_with_the_table_and_leaves_room_for_status() {
         let context = Context::default();
+        context.all_styles_mut(|style| style.animation_time = 0.0);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, crate::MAIN_WINDOW_SIZE);
         let catalog = Catalog::new("en");
         let mut window = WindowSize::new();

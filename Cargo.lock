@@ -3259,6 +3259,7 @@ dependencies = [
  "ctrlc",
  "eframe",
  "futures-lite",
+ "raw-window-handle",
  "rfd",
  "semver",
  "serde",
@@ -3268,6 +3269,7 @@ dependencies = [
  "time",
  "ureq",
  "url",
+ "x11rb",
  "zbus",
 ]
 

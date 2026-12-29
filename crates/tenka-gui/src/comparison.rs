@@ -96,6 +96,7 @@ pub fn run(
             .with_app_id(format!("{}.compare", crate::APP_ID))
             .with_icon(icon)
             .with_decorations(false)
+            .with_transparent(true)
             .with_inner_size([1000.0, 680.0])
             .with_min_inner_size([320.0, 240.0])
             .with_maximized(true),
@@ -107,6 +108,8 @@ pub fn run(
         &title,
         options,
         Box::new(move |creation| {
+            #[cfg(target_os = "linux")]
+            crate::window_shape::install(creation);
             let mut comparison = Comparison::new(&creation.egui_ctx, catalog, theme, uppercase);
             comparison.layout = crate::comparison_layout::Layout::load(creation.storage)
                 .unwrap_or_else(|error| {
@@ -278,7 +281,8 @@ impl Comparison {
         };
         let (header, content) =
             area.split_top_bottom_at_y(area.top() + if short { 48.0 } else { 66.0 });
-        ui.painter().rect_filled(area, 0, p.surface);
+        ui.painter()
+            .rect_filled(area, chrome::corner_radius(ui.ctx()), p.surface);
         ui.painter()
             .hline(area.x_range(), header.bottom(), Stroke::new(1.0, p.line));
         self.header(ui, header, edge);
@@ -648,6 +652,10 @@ impl eframe::App for Comparison {
         if let Err(error) = self.layout.save() {
             eprintln!("[E253] {}\n{error}", self.catalog.text(253));
         }
+    }
+
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {

@@ -10,11 +10,12 @@
 - `crates/tenka-gui/src/main.rs` selects the channel identity, restores conversion and layout preferences, and coordinates the conversion queue and background jobs.
 - `crates/tenka-gui/src/workspace.rs` lays out the main window, conversion controls and queue totals, and shares the drop zone and buttons with comparison.
 - `crates/tenka-gui/src/chrome.rs` draws the shared title bar, handles window controls and starts native move and resize gestures.
+- `crates/tenka-gui/src/window_shape.rs` clips rounded windows on X11 desktops without compositing.
 - `crates/tenka-gui/src/segments.rs` renders and animates the format, conversion mode and comparison selectors.
 - `crates/tenka-gui/src/queue.rs` draws the visible file rows, sizes, statuses and actions and manages the queue column divider.
 - `crates/tenka-gui/src/thumbnails.rs` loads previews for visible rows on a background thread and bounds the texture cache.
 - `crates/tenka-gui/src/cli.rs` runs headless file and folder conversions and writes JSON progress and reports.
-- `crates/tenka-gui/src/about.rs` renders About, reads attribution rows from the README, and opens the hidden window settings from the logo.
+- `crates/tenka-gui/src/about.rs` animates and renders About, reads attribution rows from the README, and opens the hidden window settings from the logo.
 - `crates/tenka-gui/src/window_size.rs` renders the Secret menu and manages and persists its window size, title, and toolbar layout settings.
 - `crates/tenka-gui/src/image_info.rs` loads image and filesystem metadata, shows the details dialog, and opens the previewed file in its default viewer.
 - `crates/tenka-gui/src/updates.rs` checks GitHub for a newer stable release when requested from About in stable builds. Development builds open GitHub Releases from About.

@@ -5,6 +5,27 @@ use eframe::egui::{
 
 use crate::{Catalog, WindowSize, theme, workspace::Palette};
 
+pub(crate) const CORNER_RADIUS: u8 = 16;
+
+pub(crate) fn fills_screen(context: &eframe::egui::Context) -> bool {
+    context.input(|input| {
+        let viewport = input.viewport();
+        viewport.maximized == Some(true) || viewport.fullscreen == Some(true)
+    })
+}
+
+pub(crate) fn corner_radius(context: &eframe::egui::Context) -> u8 {
+    #[cfg(target_os = "linux")]
+    if crate::window_shape::is_masked(context) {
+        return 0;
+    }
+    if fills_screen(context) {
+        0
+    } else {
+        CORNER_RADIUS
+    }
+}
+
 pub(crate) fn brand(
     ui: &Ui,
     area: Rect,
@@ -169,12 +190,7 @@ pub(crate) fn resize_edges(ui: &mut Ui, area: Rect, window: Option<&WindowSize>)
     use CursorIcon::*;
     use ResizeDirection::*;
 
-    if window.is_some_and(|window| !window.resizable())
-        || ui.input(|input| {
-            let viewport = input.viewport();
-            viewport.maximized == Some(true) || viewport.fullscreen == Some(true)
-        })
-    {
+    if window.is_some_and(|window| !window.resizable()) || fills_screen(ui.ctx()) {
         return;
     }
     const EDGE: f32 = 6.0;

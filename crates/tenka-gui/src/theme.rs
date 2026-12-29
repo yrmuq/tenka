@@ -57,6 +57,13 @@ pub(crate) fn install_fonts(context: &Context) {
             v.menu_corner_radius = 10.into();
             v.window_fill = p.surface;
             v.panel_fill = p.surface;
+            v.selection.bg_fill = p.subtle.lerp_to_gamma(CONVERT_ACCENT, 0.26);
+            v.selection.stroke.color = p.ink;
+            v.extreme_bg_color = p.panel;
+            v.faint_bg_color = p.panel;
+            if theme == Theme::Dark {
+                v.override_text_color = Some(p.secondary);
+            }
             v.error_fg_color = if theme == Theme::Dark {
                 Color32::from_rgb(255, 154, 151)
             } else {
@@ -97,9 +104,20 @@ pub(crate) fn install_fonts(context: &Context) {
 }
 
 pub(crate) fn modal(context: &Context, id: egui::Id) -> egui::Modal {
-    egui::Modal::new(id)
+    modal_with_opacity(context, id, 1.0)
+}
+
+pub(crate) fn modal_with_opacity(context: &Context, id: egui::Id, opacity: f32) -> egui::Modal {
+    let modal = egui::Modal::new(id)
         .frame(egui::Frame::window(&context.global_style()))
-        .backdrop_color(Color32::from_rgba_unmultiplied(11, 22, 38, 89))
+        .backdrop_color(Color32::TRANSPARENT);
+    // Keep the modal's click catcher, but dim only the visible window.
+    context.layer_painter(modal.area.layer()).rect_filled(
+        context.content_rect(),
+        crate::chrome::corner_radius(context),
+        Color32::from_black_alpha((opacity * 85.0).round() as u8),
+    );
+    modal
 }
 
 pub(crate) const CONVERT_ACCENT: Color32 = Color32::from_rgb(250, 146, 56);
