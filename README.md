@@ -1,7 +1,7 @@
 <div align="center">
 <img src="assets/logo.webp" width="112" alt="Tenka logo">
 
-# Tenka
+# Tenka [転化]
 
 </div>
 
