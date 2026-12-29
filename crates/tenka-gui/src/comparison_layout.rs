@@ -69,10 +69,12 @@ impl Layout {
     }
 
     pub(super) fn save(&mut self) -> io::Result<()> {
-        if let Some(dir) = Self::directory() {
-            self.save_to(&dir)?;
+        if self.changed.is_empty() && !self.import_legacy {
+            return Ok(());
         }
-        Ok(())
+        let dir = Self::directory().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        fs::create_dir_all(&dir)?;
+        self.save_to(&dir)
     }
 
     fn save_to(&mut self, dir: &Path) -> io::Result<()> {
@@ -134,10 +136,11 @@ impl Layout {
         cells: &[Rect],
         split: bool,
         hint: &str,
-    ) {
+    ) -> bool {
         let count = cells.len();
         let rows = super::comparison::row_count(count);
         let mut offset = 0;
+        let mut released = false;
         for row in 0..rows {
             let columns = count / rows + usize::from(row < count % rows);
             for col in 0..columns {
@@ -183,6 +186,7 @@ impl Layout {
                         Sense::drag(),
                     );
                 }
+                released |= response.drag_stopped();
                 let response = response
                     .on_hover_and_drag_cursor(cursor)
                     .on_hover_text(hint);
@@ -249,6 +253,7 @@ impl Layout {
             }
             offset += columns;
         }
+        released
     }
 }
 
@@ -325,6 +330,7 @@ mod tests {
                 ctx.set_theme(theme);
                 let area = Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 400.0));
                 let mut frame = |events| {
+                    let mut released = false;
                     crate::tests::render_ui(
                         &ctx,
                         RawInput {
@@ -337,15 +343,18 @@ mod tests {
                             for (i, &cell) in cells.iter().enumerate() {
                                 ui.interact(cell, ui.scope_id().with(i), Sense::drag());
                             }
-                            layout.handles(ui, area, &cells, true, "Drag");
+                            released |= layout.handles(ui, area, &cells, true, "Drag");
                         },
                     );
+                    released
                 };
                 frame(vec![]);
                 let mut press = crate::tests::click(start);
                 press.pop();
                 frame(press);
-                frame(vec![Event::PointerMoved(start + delta)]);
+                assert!(!frame(vec![Event::PointerMoved(start + delta)]));
+                let release = crate::tests::click(start + delta).pop().unwrap();
+                assert!(frame(vec![release]));
                 let cells = layout.cells(area, 4, false);
                 assert_eq!(cells[0].size(), vec2(300.0, 200.0) + delta);
                 assert_eq!(cells[3].max, area.max);

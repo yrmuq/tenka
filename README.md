@@ -41,21 +41,22 @@ Tenka is a Linux desktop image converter for JPEG XL and WebP. It uses an egui i
 | Select **Choose folder** or the current folder name | Choose the folder for converted images. Files inside a nested output folder remain visible and are skipped until you choose another destination. |
 | Select **Convert** | Start conversion. If **Output** is empty, the folder chooser opens in the directory of the first file still in the queue. Conversion starts after you choose a folder. Existing files are kept. |
 | Select **Cancel** during conversion | Stop the batch. Select **Convert** to continue with the pending files. Cancellation discards unpublished files. Results that already have their final names stay in the output folder. |
-| Finish a conversion queue | See file counts, size savings, and time spent converting. Open the error panel or the common destination folder when available. |
+| Finish a conversion queue | See counts, savings and errors for this batch. The sidebar tracks the whole queue. |
+| Select **Convert again** | After changing the format or mode, process completed and skipped files whose settings have changed. Use the row menu to convert one file again. Earlier outputs stay on disk. |
 | Select **Retry failed** when the queue has finished | Retry failed files and rescan unreadable folders. Only recovered entries from previously failed paths are added. |
 | Select **Clear** | Remove all entries from the conversion queue and reset the output folder. |
-| Select the red **!** above the progress bar | View conversion errors. Select an error to jump to its queue row, or select the share icon to copy all errors. |
+| Select the red **!** or the error count above the progress bar | View all queue errors. Select an error to highlight its row, or select the copy icon to copy the displayed list. |
 | Select **… → Remove from list** on a row | Remove the entry from the queue without deleting the original or result. |
 | Select the split rectangle on a completed row | Compare the original on the left with the converted image on the right. |
 | Drag the line between **Original** and **Output**, or the edge of **Settings** | Resize the columns or sidebar. Tenka remembers both positions after restart. |
 | Select **…** on a row | View file details or reveal the original or result in its folder. Right-clicking the output size also lets you reveal the result. |
 | Select the thumbnail or information icon, or click the output size | Inspect the original or result. Expand **EXIF data** to view its tags. |
 | Double-click an image preview in its details | Open the file in the default image viewer. |
-| Select **Compare** in the header | Drop images into the window or select **Add files**. **Add** brings in more images. The window limits loaded textures to 512 MiB. Use **Clear** to release them. |
+| Select **Compare** in the header | Select **Add files** to start and **Add** to bring in more images. Use **×** by a caption to remove one image or **Clear** to release all images. The window limits loaded textures to 512 MiB. |
 | **Split** or **Side by side** | Reveal different parts of the images in one frame or view them in separate panes. The captions show the file names, dimensions and sizes. |
 | Scroll over an image or use **−** and **+** | Zoom all images together. Scroll to zoom at the pointer. Drag an image to pan. Select the zoom factor to fit and recenter all images. |
 | Drag a border between images | Resize the comparison panes in either mode. Tenka remembers the proportions for each image count. |
-| Select the globe | Cycle through System, English, and Russian. |
+| Select the globe | Cycle through System, English, and Russian. An **A** inside the globe marks the automatic language setting. |
 | Select the monitor, sun or moon | Cycle through system appearance, light and dark. |
 | Select the information icon in the header | Open About to see the installed version, project links, and components. In Tenka, **Check for updates** looks for a newer stable release. In Tenka dev, **Dev builds** opens GitHub Releases. Viewing drafts requires repository write access. |
 
@@ -137,3 +138,5 @@ Tenka is distributed under the [GNU General Public License, version 3](LICENSE).
 | kamadak-exif | [kamadak/exif-rs](https://github.com/kamadak/exif-rs) | `BSD-2-Clause` | EXIF metadata parsing. |
 | SSIMULACRA2 | [rust-av/ssimulacra2](https://github.com/rust-av/ssimulacra2) | `BSD-2-Clause` | Perceptual quality metric. |
 | ureq | [algesten/ureq](https://github.com/algesten/ureq) | `MIT OR Apache-2.0` | HTTPS checks for updates. |
+| AccessKit | [AccessKit/accesskit](https://github.com/AccessKit/accesskit) | `MIT OR Apache-2.0` | Screen reader support. |
+| ashpd | [bilelmoussaoui/ashpd](https://github.com/bilelmoussaoui/ashpd) | `MIT` | Linux file and folder dialogs. |

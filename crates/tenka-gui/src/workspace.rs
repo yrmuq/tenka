@@ -10,7 +10,7 @@ use crate::{
     icons::{self, Glyph},
     theme, theme_id,
 };
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{path::Path, sync::atomic::Ordering, time::Duration};
 
 pub(super) const SIDEBAR_WIDTH: f32 = 320.0;
 const MIN_SIDEBAR: f32 = 252.0;
@@ -31,7 +31,12 @@ pub(super) struct Palette {
 
 impl Palette {
     pub fn new(ui: &Ui) -> Self {
-        Self::for_dark(ui.visuals().dark_mode)
+        let dark = ui.visuals().dark_mode;
+        if theme::high_contrast(ui.ctx()) {
+            theme::contrast_palette(dark)
+        } else {
+            Self::for_dark(dark)
+        }
     }
 
     pub fn for_dark(dark_mode: bool) -> Self {
@@ -99,6 +104,29 @@ pub(super) enum Action {
     Import,
     Convert,
     Cancel,
+}
+
+fn folder_title(ui: &Ui, path: &Path, width: f32) -> String {
+    let tail = path
+        .ancestors()
+        .nth(2)
+        .and_then(|base| path.strip_prefix(base).ok())
+        .unwrap_or(path);
+    let title = display_path(ui, tail);
+    // Leave room for both icons, padding, gaps and the border before dropping the parent.
+    let available = width - 2.0 * ui.spacing().button_padding.x - 2.0 * 17.0 - 3.0 * 9.0 - 2.0;
+    let text = egui::WidgetText::from(theme::text(&title, 14.0, 480.0));
+    let galley = text.into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    if galley.size().x <= available {
+        title
+    } else {
+        display_name(ui, path)
+    }
 }
 
 pub(super) fn action(ui: &mut Ui, area: Rect, kind: Action, name: &str, enabled: bool) -> Response {
@@ -206,14 +234,7 @@ pub(super) fn action(ui: &mut Ui, area: Rect, kind: Action, name: &str, enabled:
             }
         }
         let response = widget.response.on_hover_cursor(CursorIcon::PointingHand);
-        if response.has_focus() && !response.hovered() {
-            ui.painter().rect_stroke(
-                area,
-                10,
-                Stroke::new(1.5, theme::CONVERT_ACCENT),
-                egui::StrokeKind::Inside,
-            );
-        }
+        theme::focus_ring(ui, &response, 10);
         response
     })
 }
@@ -288,6 +309,7 @@ pub(super) fn menu_item(ui: &mut Ui, icon: Glyph, name: &str) -> Response {
             if danger { red } else { theme::CONVERT_ACCENT },
         );
     }
+    theme::focus_ring(ui, &row.response, 8);
     row.response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
@@ -301,7 +323,7 @@ pub(super) fn drop_target(
     scanning: bool,
 ) -> bool {
     let p = Palette::new(ui);
-    let over = ui.input(|input| !input.raw.hovered_files.is_empty());
+    let over = enabled && ui.input(|input| !input.raw.hovered_files.is_empty());
     let lift = ui
         .ctx()
         .animate_bool_responsive(ui.scope_id().with("drop_hover"), over);
@@ -483,12 +505,12 @@ impl Tenka {
         let language = match self.language.as_str() {
             "en" => "English",
             "ru" => "Русский",
-            _ => self.label(5),
+            _ => self.label(407),
         };
         let language_label = format!("{} · {language}", self.label(3));
         if tools
             .place(button(97.0), |ui: &mut Ui| {
-                icons::globe(ui, &language_label)
+                icons::globe(ui, &language_label, self.language == "system")
             })
             .clicked()
         {
@@ -552,6 +574,7 @@ impl Tenka {
             self.removed.clear();
             self.reindex();
             self.queue_jump = None;
+            self.clear_feedback();
             self.batch_summary = Summary::default();
             self.completed_summary = None;
             self.folder = None;
@@ -559,14 +582,34 @@ impl Tenka {
             self.folder_requests.clear();
             ui.ctx().request_repaint();
         }
-        for error in [&self.folder_failure, &self.comparison_failure]
-            .into_iter()
-            .flatten()
-        {
-            let strip = line(list, list.top(), 24.0);
-            let mut child = ui.new_child(UiBuilder::new().max_rect(strip));
+        for comparison in [false, true] {
+            let Some(error) = (if comparison {
+                &self.comparison_failure
+            } else {
+                &self.folder_failure
+            }) else {
+                continue;
+            };
+            let strip = line(list, list.top(), 28.0);
+            let (message, close) = strip.split_left_right_at_x(strip.right() - 28.0);
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(message)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
             self.show_error(&mut child, error);
-            list.min.y += 26.0;
+            if ui
+                .place(close, |ui: &mut Ui| icons::close(ui, self.label(142)))
+                .clicked()
+            {
+                if comparison {
+                    self.comparison_failure = None;
+                } else {
+                    self.folder_failure = None;
+                }
+                ui.ctx().request_repaint();
+            }
+            list.min.y += 30.0;
         }
         if self.excluded > 0 {
             label(
@@ -582,7 +625,7 @@ impl Tenka {
             self.drop_zone(ui, list, enabled);
         } else {
             let mut queue = ui.new_child(UiBuilder::new().id_salt("queue").max_rect(list));
-            self.show_queue(&mut queue, self.worker.is_some());
+            self.show_queue(&mut queue, !enabled || self.scans_pending != 0);
         }
     }
 
@@ -622,7 +665,13 @@ impl Tenka {
         if drop_target(
             ui,
             area,
-            self.label(if scanning { 149 } else { 277 }),
+            self.label(if scanning {
+                149
+            } else if crate::file_drop::supported(ui.ctx()) {
+                277
+            } else {
+                406
+            }),
             self.label(278),
             self.label(151),
             enabled,
@@ -638,7 +687,8 @@ impl Tenka {
         let width_padding = if area.width() < 300.0 { 14.0 } else { 24.0 };
         let panel = area.shrink2(vec2(width_padding, if short { 12.0 } else { 26.0 }));
         let top = panel.top();
-        let busy = self.worker.is_some();
+        let picking = self.folder_picker.is_some() || self.add_dialog.is_some();
+        let busy = self.worker.is_some() || picking;
         let heading = line(panel, top, 30.0);
         icons::draw(
             ui,
@@ -675,18 +725,18 @@ impl Tenka {
             (OptimizationMode::Cheap, self.label(113), ""),
         ];
         segments(ui, mode, &mut self.mode, &choices, !busy);
-        let picking = self.folder_picker.is_some() || self.add_dialog.is_some();
         let title = self
             .folder
             .as_deref()
-            .map(|path| display_name(ui, path))
+            .map(|path| folder_title(ui, path, folder.width()))
             .unwrap_or_else(|| self.label(271).into());
         let hint = self
             .folder
             .as_deref()
             .map(|path| display_path(ui, path))
             .unwrap_or_else(|| self.label(10).into());
-        if action(ui, folder, Action::Pick, &title, !busy && !picking)
+        if action(ui, folder, Action::Pick, &title, !busy)
+            .on_disabled_hover_text(&hint)
             .on_hover_text(hint)
             .clicked()
         {
@@ -698,47 +748,67 @@ impl Tenka {
         let stats = panel
             .with_min_y(folder.bottom() + 6.0)
             .with_max_y(convert.top() - if short { 8.0 } else { 18.0 });
-        self.progress(ui, stats);
+        let stopping = self.stopping();
+        self.progress(ui, stats, stopping);
         let retry = self.pending_count() == 0 && self.errors > 0;
-        let (kind, title, enabled) = if let Some(worker) = &self.worker {
-            (
-                Action::Cancel,
-                130,
-                !worker.cancelled.load(Ordering::Relaxed),
-            )
+        let reconvert = !retry && self.pending_count() == 0 && self.can_reconvert();
+        let (kind, title, enabled) = if self.worker.is_some() {
+            (Action::Cancel, if stopping { 311 } else { 130 }, !stopping)
         } else {
             (
                 Action::Convert,
-                if retry { 241 } else { 22 },
-                (self.pending_count() > 0 || retry) && self.scans_pending == 0 && !picking,
+                if retry {
+                    241
+                } else if reconvert {
+                    310
+                } else {
+                    22
+                },
+                (self.pending_count() > 0 || retry || reconvert)
+                    && self.scans_pending == 0
+                    && !picking,
             )
         };
         if action(ui, convert, kind, self.label(title), enabled).clicked() {
             if let Some(worker) = &self.worker {
                 worker.cancelled.store(true, Ordering::Relaxed);
+                ui.ctx().request_repaint();
             } else if retry {
                 self.retry_failures(ui.ctx());
+            } else if reconvert {
+                self.reconvert(ui.ctx());
             } else {
                 self.convert_or_pick_folder(ui.ctx());
             }
         }
     }
 
-    fn progress(&mut self, ui: &mut Ui, area: Rect) {
+    pub(super) fn stopping(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| worker.cancelled.load(Ordering::Relaxed))
+    }
+
+    fn progress(&mut self, ui: &mut Ui, area: Rect, stopping: bool) {
         let p = Palette::new(ui);
         let total = self.queue.len().saturating_sub(self.excluded);
-        if self.queue.is_empty() {
-            if self.scans_pending > 0 {
+        if total == 0 {
+            if self.scans_pending > 0 || self.excluded > 0 {
                 label(
                     ui,
                     line(area, area.bottom() - 22.0, 22.0),
-                    theme::text(self.label(149), 13.0, 470.0).color(p.muted),
+                    theme::text(
+                        self.label(if self.scans_pending > 0 { 149 } else { 312 }),
+                        13.0,
+                        470.0,
+                    )
+                    .color(p.muted),
                 );
             }
             return;
         }
         let done = total.saturating_sub(self.pending_count());
-        let fraction = done as f32 / total.max(1) as f32;
+        let fraction = done as f32 / total as f32;
         let bottom = area.bottom();
         let status = line(area, bottom - 80.0, 22.0);
         let state = self.label(if self.errors > 0 { 275 } else { 135 });
@@ -752,7 +822,7 @@ impl Tenka {
         );
         label(ui, status.with_max_x(status.right() - 45.0), text)
             .on_hover_text(format!("{state} {count}"));
-        let percent = format!("{}%", done.saturating_mul(100) / total.max(1));
+        let percent = format!("{}%", done.saturating_mul(100) / total);
         let right = |ui: &mut Ui, rect: Rect, text: String, color| {
             let mut child = ui.new_child(
                 UiBuilder::new()
@@ -796,7 +866,7 @@ impl Tenka {
         right(ui, saved, size, value_color);
         let info = line(area, bottom - 111.0, 27.0);
         let working = self.worker.is_some();
-        if working || self.scans_pending > 0 {
+        if (working && !stopping) || self.scans_pending > 0 {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
             let estimate = self
                 .worker
@@ -825,6 +895,37 @@ impl Tenka {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_title_keeps_parent_if_it_fits_and_never_hides_the_leaf() {
+        let context = egui::Context::default();
+        theme::install_fonts(&context);
+        crate::tests::render_ui(&context, Default::default(), |ui| {
+            let path = Path::new("/albums/summer/export");
+            assert_eq!(folder_title(ui, path, 272.0), "summer/export");
+            let path = Path::new("/albums/a-very-long-parent-folder-name/export");
+            assert_eq!(folder_title(ui, path, 224.0), "export");
+            assert_eq!(folder_title(ui, Path::new("/"), 224.0), "/");
+        });
+    }
+
+    #[test]
+    fn excluded_only_queue_suggests_a_different_destination() {
+        let context = egui::Context::default();
+        let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(context.clone()));
+        app.catalog = crate::Catalog::new("en");
+        app.add_inputs([crate::InputFile::from(std::path::PathBuf::from(
+            "excluded.jpg",
+        ))]);
+        app.queue[0].status = crate::Status::Excluded;
+        app.reindex();
+        let area = Rect::from_min_size(pos2(24.0, 20.0), vec2(224.0, 130.0));
+        let frame = crate::tests::render_ui(&context, Default::default(), |ui| {
+            app.progress(ui, area, false);
+        });
+        assert!(crate::tests::text_position(&frame, app.label(312)).is_some());
+        assert!(crate::tests::text_position(&frame, "Done 0 of 0").is_none());
+    }
 
     #[test]
     fn folder_label_and_icons_stay_in_place_on_hover() {

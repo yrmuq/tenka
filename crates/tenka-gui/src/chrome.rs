@@ -86,14 +86,7 @@ fn button(ui: &Ui, center: Pos2, control: Control, catalog: &Catalog) -> bool {
     };
     let fill = p.surface.lerp_to_gamma(background, hover);
     painter.rect_filled(rect.shrink(2.0 * press), 8, fill);
-    if response.has_focus() {
-        painter.rect_stroke(
-            rect,
-            8,
-            Stroke::new(1.5, theme::CONVERT_ACCENT),
-            StrokeKind::Inside,
-        );
-    }
+    theme::focus_ring(ui, &response, 8);
     let stroke = Stroke::new(
         1.3,
         p.ink

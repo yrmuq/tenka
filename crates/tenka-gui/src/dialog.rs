@@ -125,6 +125,25 @@ impl<T: Default> Dialog<T> {
     }
 }
 
+// Reserve the window frame and room for the opening bounce.
+const PANEL_INSET: f32 = 60.0;
+
+pub fn set_width(ui: &mut Ui, preferred: f32) {
+    let available = (ui.ctx().content_rect().width() - PANEL_INSET).max(1.0);
+    ui.set_width(preferred.min(available));
+    // Set the limit before the header because set_max_height resets the layout cursor.
+    ui.set_max_height((ui.ctx().content_rect().height() - PANEL_INSET).max(48.0));
+}
+
+/// Keep the header and close button outside the scrolling region.
+pub fn body<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::ScrollArea::vertical()
+        .max_height(ui.available_height().max(48.0))
+        .auto_shrink([false, true])
+        .show(ui, contents)
+        .inner
+}
+
 pub fn header(ui: &mut Ui, catalog: &Catalog, icon: Glyph, title: u16) {
     let p = Palette::new(ui);
     ui.horizontal(|ui| {
@@ -190,6 +209,7 @@ pub fn action(ui: &mut Ui, title: &str, icon: Glyph) -> egui::Response {
     if let Some(rect) = button.rect(slot) {
         icons::draw(ui, rect.center(), icon, ink);
     }
+    theme::focus_ring(ui, &button.response, 10);
     button
         .response
         .on_hover_cursor(egui::CursorIcon::PointingHand)

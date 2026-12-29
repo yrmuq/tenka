@@ -127,16 +127,12 @@ pub(crate) fn segments<T: Copy + Eq>(
                 )
             })
             .on_hover_cursor(CursorIcon::PointingHand);
-        if response.has_focus() || amount > 0.0 {
-            let focus = response.has_focus() && !response.hovered();
-            let color = if focus {
-                theme::CONVERT_ACCENT
-            } else {
-                p.muted.gamma_multiply(0.22 * amount)
-            };
+        if amount > 0.0 && !response.has_focus() {
+            let color = p.muted.gamma_multiply(0.22 * amount);
             ui.painter()
                 .rect_stroke(rect, 7, Stroke::new(1.0, color), egui::StrokeKind::Inside);
         }
+        theme::focus_ring(ui, &response, 7);
         if response.clicked() && !current {
             *selected = value;
             ui.ctx().request_repaint();

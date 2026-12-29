@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     io::{self, BufRead},
     path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -110,12 +111,13 @@ pub fn run(
         Box::new(move |creation| {
             #[cfg(target_os = "linux")]
             crate::window_shape::install(creation);
+            #[cfg(target_os = "linux")]
+            crate::file_drop::install(creation);
             let mut comparison = Comparison::new(&creation.egui_ctx, catalog, theme, uppercase);
-            comparison.layout = crate::comparison_layout::Layout::load(creation.storage)
-                .unwrap_or_else(|error| {
-                    eprintln!("[E254] {}\n{error}", comparison.catalog.text(254));
-                    Default::default()
-                });
+            match crate::comparison_layout::Layout::load(creation.storage) {
+                Ok(layout) => comparison.layout = layout,
+                Err(error) => comparison.layout_error(254, error),
+            }
             comparison.preferences = title_case.map(|_| listen_for_preferences(&creation.egui_ctx));
             comparison.add(paths);
             Ok(Box::new(comparison))
@@ -133,7 +135,9 @@ struct Comparison {
     next: usize,
     texture_bytes: usize,
     loading: Option<Receiver<Result<ComparisonPixels, Failure>>>,
-    picker: Option<Receiver<Vec<PathBuf>>>,
+    picker: Option<jobs::Picker<Vec<PathBuf>>>,
+    failure: Option<Failure>,
+    skipped_duplicates: bool,
     camera: Camera,
     split: bool,
     layout: crate::comparison_layout::Layout,
@@ -158,7 +162,6 @@ impl Comparison {
     fn new(context: &Context, catalog: Catalog, theme: ThemePreference, uppercase: bool) -> Self {
         theme::install_fonts(context);
         context.set_theme(theme);
-        theme::apply_light_text_contrast(context);
         Self {
             catalog,
             uppercase,
@@ -170,6 +173,8 @@ impl Comparison {
             texture_bytes: 0,
             loading: None,
             picker: None,
+            failure: None,
+            skipped_duplicates: false,
             camera: Camera::default(),
             split: true,
             layout: Default::default(),
@@ -177,10 +182,57 @@ impl Comparison {
     }
 
     fn add(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
-        self.images.extend(paths.into_iter().map(|path| Entry {
-            path,
-            view: EntryView::Pending,
-        }));
+        let mut paths = paths.into_iter().peekable();
+        if paths.peek().is_none() {
+            return;
+        }
+        let mut known: HashSet<_> = self.images.iter().map(|e| e.path.clone()).collect();
+        self.skipped_duplicates = false;
+        for path in paths {
+            if known.insert(path.clone()) {
+                self.images.push(Entry {
+                    path,
+                    view: EntryView::Pending,
+                });
+            } else {
+                self.skipped_duplicates = true;
+            }
+        }
+    }
+
+    fn remove(&mut self, index: usize) {
+        let removed = self.images.remove(index);
+        if let EntryView::Image { tiles, .. } = removed.view {
+            self.texture_bytes -= tiles
+                .iter()
+                .map(|(_, texture)| texture.byte_size())
+                .sum::<usize>();
+        }
+        // The outstanding receiver always belongs to the entry at next.
+        if index < self.next {
+            self.next -= 1;
+        } else if index == self.next {
+            self.loading = None;
+        }
+        if self.images.is_empty() {
+            self.camera = Camera::default();
+        }
+        self.skipped_duplicates = false;
+    }
+
+    fn layout_error(&mut self, label: u16, error: io::Error) {
+        let failure = Failure {
+            label,
+            detail: error.to_string(),
+        };
+        eprintln!("{}", failure.description(&self.catalog));
+        self.failure = Some(failure);
+    }
+
+    fn save_layout(&mut self) {
+        if let Err(error) = self.layout.save() {
+            self.layout_error(253, error);
+        }
     }
 
     fn pick_images(&mut self, context: &Context) {
@@ -198,13 +250,20 @@ impl Comparison {
         let Some(receiver) = &self.picker else {
             return;
         };
-        match receiver.try_recv() {
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(jobs::picker_failure()),
+        };
+        self.picker = None;
+        match result {
             Ok(files) => {
-                self.picker = None;
+                if self.failure.as_ref().is_some_and(|e| e.label == 258) {
+                    self.failure = None;
+                }
                 self.add(files);
             }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => self.picker = None,
+            Err(error) => self.failure = Some(error),
         }
     }
 
@@ -283,17 +342,30 @@ impl Comparison {
             .rect_filled(area, chrome::corner_radius(ui.ctx()), p.surface);
         ui.painter()
             .hline(area.x_range(), header.bottom(), Stroke::new(1.0, p.line));
-        self.header(ui, header, edge);
-        if content.width() < 320.0 || content.height() < 192.0 {
+        let title = chrome::title_bar(ui, header, &self.catalog);
+        let wrap = !self.images.is_empty() && title.width() < 80.0;
+        if !wrap {
+            self.header(ui, title, edge);
+        }
+        let minimum = vec2(202.0, if wrap { 232.0 } else { 192.0 });
+        if wrap || content.width() < minimum.x || content.height() < minimum.y {
             // Keyboard zoom can leave fewer logical points than the native minimum.
             let mut viewport = ui.new_child(UiBuilder::new().max_rect(content));
+            viewport.shrink_clip_rect(content);
             ScrollArea::both()
                 .auto_shrink([false, false])
                 .show(&mut viewport, |ui| {
-                    let (bounds, _) = ui.allocate_exact_size(
-                        ui.available_size().max(vec2(320.0, 192.0)),
-                        Sense::hover(),
-                    );
+                    let (mut bounds, _) =
+                        ui.allocate_exact_size(ui.available_size().max(minimum), Sense::hover());
+                    if wrap {
+                        let (actions, rest) = bounds.split_top_bottom_at_y(bounds.top() + 40.0);
+                        self.header(
+                            ui,
+                            actions.with_max_x(actions.left() + area.width().max(80.0)),
+                            edge,
+                        );
+                        bounds = rest;
+                    }
                     self.content(ui, bounds, edge, short);
                 });
         } else {
@@ -303,42 +375,86 @@ impl Comparison {
     }
 
     fn content(&mut self, ui: &mut Ui, content: Rect, edge: f32, short: bool) {
-        let content = content.shrink2(vec2(edge, 0.0));
+        let mut content = content.shrink2(vec2(edge, 0.0));
+        let picking = self.picker.is_some() && !self.images.is_empty();
+        if self.failure.is_some() || self.skipped_duplicates || picking {
+            let (notice, rest) = content.split_top_bottom_at_y(content.top() + 32.0);
+            let (text, dismiss) = notice.split_left_right_at_x(notice.right() - 28.0);
+            let (message, hint, color) = if let Some(error) = &self.failure {
+                (
+                    error.summary(&self.catalog),
+                    error.description(&self.catalog),
+                    ui.visuals().error_fg_color,
+                )
+            } else {
+                let message = self.catalog.text(if picking { 402 } else { 346 });
+                (
+                    message.to_owned(),
+                    message.to_owned(),
+                    Palette::new(ui).secondary,
+                )
+            };
+            label(ui, text, theme::text(message, 13.0, 500.0).color(color)).on_hover_text(hint);
+            if (!picking || self.failure.is_some())
+                && ui
+                    .place(dismiss, |ui: &mut Ui| {
+                        icons::close(ui, self.catalog.text(142))
+                    })
+                    .clicked()
+            {
+                if self.failure.is_some() {
+                    self.failure = None;
+                } else {
+                    self.skipped_duplicates = false;
+                }
+            }
+            content = rest;
+        }
         if self.images.is_empty() {
             self.empty(ui, content.shrink2(vec2(0.0, edge)));
         } else {
-            let (tools, canvas) =
-                content.split_top_bottom_at_y(content.top() + if short { 48.0 } else { 76.0 });
+            let height = if content.width() < 278.0 {
+                80.0
+            } else if short {
+                48.0
+            } else {
+                76.0
+            };
+            let (tools, canvas) = content.split_top_bottom_at_y(content.top() + height);
             self.toolbar(ui, tools);
             let row = if short { 38.0 } else { 66.0 };
             let rows = row_count(self.images.len()) as f32;
             let visible = (canvas.height() / (3.0 * row)).floor().max(1.0).min(rows);
             let (preview, captions) = canvas.split_top_bottom_at_y(canvas.bottom() - visible * row);
-            if preview.is_positive() {
-                self.show_images(ui, preview);
-            }
-            self.show_captions(ui, captions, row * rows);
+            let bounds = self.show_images(ui, preview);
+            self.show_captions(ui, captions, row, bounds);
         }
     }
 
-    fn header(&mut self, ui: &mut Ui, area: Rect, edge: f32) {
+    fn header(&mut self, ui: &mut Ui, mut bar: Rect, edge: f32) {
         let p = Palette::new(ui);
-        let mut bar = chrome::title_bar(ui, area, &self.catalog);
         let y = bar.center().y;
-        if !self.images.is_empty() && bar.width() >= 90.0 {
+        if !self.images.is_empty() {
             ui.painter().vline(
                 bar.right() - 3.0,
                 y - 11.0..=y + 11.0,
                 Stroke::new(1.0, p.line),
             );
             let small = bar.width() < 502.0;
+            let narrow = bar.width() < 110.0;
             let height = if bar.height() < 60.0 { 32.0 } else { 40.0 };
             if !small {
                 bar.max.x -= 9.0;
             }
             let mut button = |ui: &mut Ui, kind, glyph, id, enabled| {
-                let w = if small { 34.0 } else { 116.0 };
-                bar.max.x -= w + 9.0;
+                let w = if narrow {
+                    30.0
+                } else if small {
+                    34.0
+                } else {
+                    116.0
+                };
+                bar.max.x -= w + if narrow { 6.0 } else { 9.0 };
                 let rect =
                     Rect::from_min_size(pos2(bar.right(), y - height * 0.5), vec2(w, height));
                 let title = self.catalog.text(id);
@@ -358,6 +474,7 @@ impl Comparison {
                     response.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::Role::Button, enabled, title)
                     });
+                    theme::focus_ring(ui, &response, 8);
                     response
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(title)
@@ -367,12 +484,13 @@ impl Comparison {
                 }
             };
             let add = button(ui, Action::Import, Glyph::Plus, 269, self.picker.is_none());
-            if button(ui, Action::Clear, Glyph::Trash, 23, true) {
+            if button(ui, Action::Clear, Glyph::Trash, 23, self.picker.is_none()) {
                 self.images.clear();
                 self.texture_bytes = 0;
                 self.next = 0;
                 self.loading = None;
                 self.camera = Camera::default();
+                self.skipped_duplicates = false;
             }
             if add {
                 self.pick_images(ui.ctx());
@@ -403,7 +521,13 @@ impl Comparison {
         if crate::workspace::drop_target(
             ui,
             area,
-            self.catalog.text(305),
+            self.catalog.text(if self.picker.is_some() {
+                402
+            } else if crate::file_drop::supported(ui.ctx()) {
+                305
+            } else {
+                341
+            }),
             self.catalog.text(304),
             self.catalog.text(151),
             self.picker.is_none(),
@@ -413,20 +537,62 @@ impl Comparison {
         }
     }
 
+    fn ready(&self) -> usize {
+        self.images
+            .iter()
+            .filter(|entry| matches!(entry.view, EntryView::Image { .. }))
+            .count()
+    }
+
     fn toolbar(&mut self, ui: &mut Ui, area: Rect) {
         let p = Palette::new(ui);
-        let height = if area.height() < 60.0 { 36.0 } else { 42.0 };
-        let y = area.center().y - height * 0.5;
+        let ready = self.ready();
+        if ready == 0 {
+            let text = self.catalog.text(if self.next < self.images.len() {
+                195
+            } else {
+                343
+            });
+            label(ui, area, theme::text(text, 13.0, 490.0).color(p.muted)).on_hover_text(text);
+            return;
+        }
+        let stacked = area.width() < 278.0;
+        let height = if stacked || area.height() < 60.0 {
+            36.0
+        } else {
+            42.0
+        };
+        let y = if stacked {
+            area.top() + 2.0
+        } else {
+            area.center().y - height * 0.5
+        };
         let zoom_width = if area.width() < 390.0 { 118.0 } else { 148.0 };
-        let mode_width = (area.width() - zoom_width - 8.0).clamp(152.0, 224.0);
+        let mode_width = if stacked {
+            area.width()
+        } else {
+            (area.width() - zoom_width - 8.0).clamp(152.0, 224.0)
+        };
         let mode = Rect::from_min_size(pos2(area.left(), y), vec2(mode_width, height));
-        let choices = [
-            (true, self.catalog.text(104), self.catalog.text(306)),
-            (false, self.catalog.text(123), self.catalog.text(123)),
-        ];
-        segments(ui, mode, &mut self.split, &choices, true);
-        let zoom =
-            Rect::from_min_size(pos2(area.right() - zoom_width, y), vec2(zoom_width, height));
+        if ready == 1 {
+            let hint = self.catalog.text(if self.next < self.images.len() {
+                195
+            } else {
+                340
+            });
+            label(ui, mode, theme::text(hint, 13.0, 490.0).color(p.secondary)).on_hover_text(hint);
+        } else {
+            let choices = [
+                (true, self.catalog.text(104), self.catalog.text(306)),
+                (false, self.catalog.text(123), self.catalog.text(123)),
+            ];
+            segments(ui, mode, &mut self.split, &choices, true);
+        }
+        let zoom = if stacked {
+            mode.translate(vec2(0.0, height + 4.0))
+        } else {
+            Rect::from_min_size(pos2(area.right() - zoom_width, y), vec2(zoom_width, height))
+        };
         let hint = self.catalog.text(307);
         if zoom.left() - mode.right() > 466.0 {
             let center = area
@@ -459,6 +625,7 @@ impl Comparison {
                 )
             });
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, title));
+            theme::focus_ring(ui, &response, 6);
             response
                 .on_hover_text(title)
                 .on_hover_cursor(CursorIcon::PointingHand)
@@ -480,15 +647,28 @@ impl Comparison {
         }
     }
 
-    fn show_images(&mut self, ui: &mut Ui, area: Rect) {
+    fn split_bounds(&self, area: Rect) -> Rect {
+        // Keep every divider inside the part of the shared frame occupied by all images.
+        self.images.iter().fold(area, |bounds, entry| {
+            if let EntryView::Image { size, .. } = &entry.view {
+                bounds.intersect(self.camera.image_rect(area, *size))
+            } else {
+                bounds
+            }
+        })
+    }
+
+    fn show_images(&mut self, ui: &mut Ui, area: Rect) -> Rect {
         let p = Palette::new(ui);
-        let cells = self.layout.cells(area, self.images.len(), false);
+        let split = self.split && self.ready() >= 2;
+        let bounds = if split { self.split_bounds(area) } else { area };
+        let cells = self.layout.cells(bounds, self.images.len(), false);
         let regions = cells
             .iter()
             .copied()
             .map(|cell| {
-                if self.split {
-                    cell
+                if split {
+                    extend_outer_edges(cell, bounds, area)
                 } else {
                     cell.shrink(3.0_f32.min(cell.width().min(cell.height()) * 0.1))
                 }
@@ -499,7 +679,7 @@ impl Comparison {
             let EntryView::Image { size, .. } = &entry.view else {
                 continue;
             };
-            let frame = if self.split { area } else { region };
+            let frame = if split { area } else { region };
             let response = ui
                 .interact(region, ui.scope_id().with(index), Sense::drag())
                 .on_hover_cursor(CursorIcon::Grab);
@@ -522,7 +702,7 @@ impl Comparison {
             painter.rect_filled(region, 0, p.subtle);
             match &entry.view {
                 EntryView::Image { size, tiles, .. } => {
-                    let frame = if self.split { area } else { region };
+                    let frame = if split { area } else { region };
                     let image = self.camera.image_rect(frame, *size);
                     for (bounds, texture) in tiles {
                         let tile = Rect::from_min_max(
@@ -562,12 +742,27 @@ impl Comparison {
             }
         }
 
-        self.layout
-            .handles(ui, area, &cells, self.split, self.catalog.text(306));
+        if self
+            .layout
+            .handles(ui, bounds, &cells, split, self.catalog.text(306))
+        {
+            self.save_layout();
+            ui.ctx().request_repaint();
+        }
+        bounds
     }
 
-    fn show_captions(&self, ui: &mut Ui, area: Rect, height: f32) {
+    fn show_captions(&mut self, ui: &mut Ui, area: Rect, row: f32, columns: Rect) {
         let p = Palette::new(ui);
+        let mut remove = None;
+        // A very thin split may not have room for even the remove button.
+        let count = self.images.len();
+        let stacked = self
+            .layout
+            .cells(columns, count, true)
+            .into_iter()
+            .any(|cell| extend_outer_edges(cell, columns, area).width() < 60.0);
+        let rows = if stacked { count } else { row_count(count) };
         let mut list = ui.new_child(UiBuilder::new().max_rect(area));
         list.set_clip_rect(area.intersect(ui.clip_rect()));
         list.spacing_mut().scroll = egui::style::ScrollStyle::floating();
@@ -576,10 +771,18 @@ impl Comparison {
             .min_scrolled_height(0.0)
             .show(&mut list, |ui| {
                 let (bounds, _) =
-                    ui.allocate_exact_size(vec2(area.width(), height), Sense::hover());
-                let cells = self.layout.cells(bounds, self.images.len(), true);
+                    ui.allocate_exact_size(vec2(area.width(), row * rows as f32), Sense::hover());
+                let columns = bounds
+                    .with_min_x(columns.left())
+                    .with_max_x(columns.right());
+                let cells = self.layout.cells(columns, count, true);
                 for (i, (entry, cell)) in self.images.iter().zip(cells).enumerate() {
-                    if !ui.is_rect_visible(cell) || cell.width() < 12.0 {
+                    let cell = if stacked {
+                        line(bounds, bounds.top() + i as f32 * row, row)
+                    } else {
+                        extend_outer_edges(cell, columns, bounds)
+                    };
+                    if !ui.is_rect_visible(cell) {
                         continue;
                     }
                     if cell.left() > area.left() {
@@ -590,11 +793,35 @@ impl Comparison {
                         );
                     }
                     let mut text = cell.shrink2(vec2(9.0_f32.min(cell.width() * 0.2), 0.0));
-                    if cell.width() >= 188.0 {
-                        let badge = Rect::from_center_size(
-                            text.left_center() + vec2(16.0, 0.0),
-                            vec2(32.0, 28.0),
-                        );
+                    let remove_rect = Rect::from_center_size(
+                        cell.right_center() - vec2(16.0, 0.0),
+                        vec2(28.0, 26.0),
+                    );
+                    let remove_label = format!(
+                        "{} · {}",
+                        self.catalog.text(342),
+                        display_name(ui, &entry.path)
+                    );
+                    if ui
+                        .place(remove_rect, |ui: &mut Ui| icons::close(ui, &remove_label))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        remove = Some(i);
+                    }
+                    text.max.x = remove_rect.left() - 3.0;
+                    if text.width() < 12.0 {
+                        continue;
+                    }
+                    let compact = cell.width() < 188.0 && cell.height() > 52.0;
+                    let details = text;
+                    if cell.width() >= 188.0 || (compact && cell.width() >= 115.0) {
+                        let (offset, size) = if compact {
+                            (vec2(11., -11.), vec2(22., 20.))
+                        } else {
+                            (vec2(16., 0.), vec2(32., 28.))
+                        };
+                        let badge = Rect::from_center_size(text.left_center() + offset, size);
                         ui.painter().rect_filled(badge, 8, p.subtle);
                         ui.place(
                             badge,
@@ -606,7 +833,7 @@ impl Comparison {
                             )
                             .truncate(),
                         );
-                        text.min.x = badge.right() + 10.0;
+                        text.min.x = badge.right() + if compact { 5. } else { 10. };
                     }
                     let detail = match &entry.view {
                         EntryView::Image { size, bytes, .. } => format!(
@@ -622,8 +849,14 @@ impl Comparison {
                     if cell.height() > 52.0 {
                         label(
                             ui,
-                            line(text, cell.center().y + 1.0, 21.0),
-                            RichText::new(detail).size(12.5).color(p.muted),
+                            line(
+                                if compact { details } else { text },
+                                cell.center().y + 1.0,
+                                21.0,
+                            ),
+                            RichText::new(detail)
+                                .size(if compact { 11.5 } else { 12.5 })
+                                .color(p.muted),
                         )
                         .on_hover_text(&tooltip);
                         text = line(text, cell.center().y - 22.0, 22.0);
@@ -636,7 +869,27 @@ impl Comparison {
                     .on_hover_text(tooltip);
                 }
             });
+        if let Some(index) = remove {
+            self.remove(index);
+            ui.ctx().request_repaint();
+        }
     }
+}
+
+fn extend_outer_edges(mut cell: Rect, bounds: Rect, area: Rect) -> Rect {
+    if cell.left() <= bounds.left() {
+        cell.min.x = area.left();
+    }
+    if cell.right() >= bounds.right() {
+        cell.max.x = area.right();
+    }
+    if cell.top() <= bounds.top() {
+        cell.min.y = area.top();
+    }
+    if cell.bottom() >= bounds.bottom() {
+        cell.max.y = area.bottom();
+    }
+    cell
 }
 
 impl eframe::App for Comparison {
@@ -646,9 +899,7 @@ impl eframe::App for Comparison {
     }
 
     fn save(&mut self, _: &mut dyn eframe::Storage) {
-        if let Err(error) = self.layout.save() {
-            eprintln!("[E253] {}\n{error}", self.catalog.text(253));
-        }
+        self.save_layout();
     }
 
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
@@ -671,8 +922,11 @@ impl eframe::App for Comparison {
             )));
         }
         self.system_theme.apply(context, self.theme);
+        let drops = take_dropped_paths(context);
+        if self.picker.is_none() {
+            self.add(drops);
+        }
         self.poll_picker();
-        self.add(take_dropped_paths(context));
         self.load_images(context);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -738,6 +992,137 @@ impl Camera {
 mod tests {
     use super::*;
 
+    fn ready_image(size: Vec2) -> EntryView {
+        EntryView::Image {
+            size,
+            bytes: 42,
+            tiles: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn split_keeps_all_three_portraits_visible_and_aligns_the_caption_cuts() {
+        let context = Context::default();
+        let mut view = Comparison::new(&context, Catalog::new("ru"), ThemePreference::Dark, false);
+        view.add(["left.png", "middle.png", "right.png"].map(PathBuf::from));
+        let size = vec2(1000., 1500.);
+        for entry in &mut view.images {
+            entry.view = ready_image(size);
+        }
+        let area = Rect::from_min_size(pos2(24., 142.), vec2(1552., 692.));
+        for zoom in [1.0, 1.6] {
+            view.camera.zoom = zoom;
+            let visible = view.camera.image_rect(area, size).intersect(area);
+            let bounds = view.split_bounds(area);
+            let cells = view.layout.cells(bounds, 3, false);
+            let captions = view.layout.cells(bounds.translate(vec2(0., 800.)), 3, true);
+            for (cell, caption) in cells.into_iter().zip(captions) {
+                let clip = extend_outer_edges(cell, bounds, area);
+                assert!(clip.intersect(visible).width() >= 150.);
+                assert_eq!(caption.x_range(), cell.x_range());
+            }
+        }
+    }
+
+    #[test]
+    fn duplicates_and_removal_preserve_the_matching_loader_and_free_textures() {
+        let context = Context::default();
+        let mut view = Comparison::new(&context, Catalog::new("en"), ThemePreference::Dark, false);
+        view.add(["a", "b", "b", "c"].map(PathBuf::from));
+        view.add([PathBuf::from("a")]);
+        assert!(view.skipped_duplicates);
+        assert_eq!(view.images.len(), 3);
+        let texture = context.load_texture(
+            "a",
+            egui::ColorImage::filled([3, 5], Color32::WHITE),
+            TextureOptions::LINEAR,
+        );
+        view.texture_bytes = texture.byte_size();
+        view.images[0].view = EntryView::Image {
+            size: vec2(3., 5.),
+            bytes: 11,
+            tiles: vec![(Rect::EVERYTHING, texture)],
+        };
+        let (sender, receiver) = mpsc::channel();
+        view.next = 1;
+        view.loading = Some(receiver);
+        view.remove(0);
+        assert_eq!(view.texture_bytes, 0);
+        assert_eq!(view.images[view.next].path, PathBuf::from("b"));
+        assert!(view.loading.is_some());
+        view.remove(0);
+        assert!(view.loading.is_none());
+        assert!(
+            sender
+                .send(Err(Failure {
+                    label: 207,
+                    detail: String::new()
+                }))
+                .is_err()
+        );
+        assert_eq!(view.images[view.next].path, PathBuf::from("c"));
+        view.add([PathBuf::from("b")]);
+        assert_eq!(view.images.len(), 2);
+        assert!(!view.skipped_duplicates);
+    }
+
+    #[test]
+    fn picker_cancellation_is_silent_and_disconnects_are_visible() {
+        let context = Context::default();
+        let mut view = Comparison::new(&context, Catalog::new("ru"), ThemePreference::Dark, false);
+        let (sender, receiver) = mpsc::channel();
+        view.picker = Some(receiver);
+        sender.send(Ok(Vec::new())).unwrap();
+        view.poll_picker();
+        assert!(view.picker.is_none() && view.failure.is_none());
+        let (sender, receiver) = mpsc::channel();
+        view.picker = Some(receiver);
+        drop(sender);
+        view.poll_picker();
+        assert!(view.picker.is_none());
+        let message = jobs::picker_failure().summary(&view.catalog);
+        let output = crate::tests::render_ui(&context, Default::default(), |ui| {
+            view.content(
+                ui,
+                Rect::from_min_size(Pos2::ZERO, vec2(900., 540.)),
+                24.,
+                false,
+            );
+        });
+        assert!(crate::tests::text_position(&output, &message).is_some());
+    }
+
+    #[test]
+    fn one_image_prompts_for_a_second_and_failed_images_cannot_zoom() {
+        let context = Context::default();
+        let mut view = Comparison::new(&context, Catalog::new("en"), ThemePreference::Light, false);
+        view.add([PathBuf::from("a")]);
+        view.images[0].view = ready_image(vec2(40., 80.));
+        view.next = 1;
+        let draw = |view: &mut Comparison, events| {
+            crate::tests::render_ui(
+                &context,
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    view.toolbar(ui, Rect::from_min_size(Pos2::ZERO, vec2(952., 76.)));
+                },
+            )
+        };
+        let output = draw(&mut view, vec![]);
+        assert!(crate::tests::text_position(&output, view.catalog.text(340)).is_some());
+        assert!(crate::tests::text_position(&output, view.catalog.text(104)).is_none());
+        view.images[0].view = EntryView::Failed(Failure {
+            label: 207,
+            detail: String::new(),
+        });
+        let output = draw(&mut view, crate::tests::click(pos2(932., 38.)));
+        assert!(crate::tests::text_position(&output, view.catalog.text(343)).is_some());
+        assert_eq!(view.camera.zoom, 1.);
+    }
+
     #[test]
     fn narrow_comparison_wraps_errors_and_keeps_complete_hover_text() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 240.0));
@@ -789,6 +1174,15 @@ mod tests {
         for (locale, theme, size, mode, zoom, reset, clear) in [
             (
                 "ru",
+                ThemePreference::Light,
+                vec2(320., 240.) / 1.5,
+                pos2(155., 68.),
+                pos2(185., 108.),
+                pos2(106., 108.),
+                pos2(28., 24.),
+            ),
+            (
+                "ru",
                 ThemePreference::Dark,
                 vec2(320.0, 240.0),
                 pos2(136.0, 72.0),
@@ -809,6 +1203,10 @@ mod tests {
             let context = Context::default();
             let mut view = Comparison::new(&context, Catalog::new(locale), theme, false);
             view.add(["source.jpg", "result.jxl"].map(PathBuf::from));
+            for entry in &mut view.images {
+                entry.view = ready_image(vec2(300., 200.));
+            }
+            view.next = 2;
             let draw = |view: &mut Comparison, events| {
                 crate::tests::render_ui(
                     &context,

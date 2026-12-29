@@ -62,6 +62,7 @@ enum RowAction {
     Info(PathBuf, Source),
     Reveal(PathBuf),
     Compare([PathBuf; 2]),
+    Reconvert(usize),
     Remove(usize),
 }
 
@@ -111,12 +112,22 @@ impl Tenka {
             } else {
                 ScrollBarVisibility::AlwaysHidden
             });
-        if let Some(index) = self.queue_jump.take() {
+        let jump_id = ui.scope_id().with("queue_jump");
+        let now = ui.input(|input| input.time);
+        if let Some(index) = self.queue_jump.take()
+            && let Some(entry) = self.queue.get(index)
+        {
+            ui.data_mut(|data| data.insert_temp(jump_id, (jump_id.with(&entry.input.key), now)));
             let center = (index as f32 + 0.5) * row_height;
             let offset = (center - viewport.height() * 0.5)
                 .clamp(0.0, (content_height - viewport.height()).max(0.0));
             scroll_area = scroll_area.vertical_scroll_offset(offset);
         }
+        let jump = ui
+            .data(|data| data.get_temp::<(egui::Id, f64)>(jump_id))
+            .filter(|(_, start)| now - start < 1.6);
+        let allow_reconvert = !busy && self.pending_count() == 0;
+        let stopping = self.stopping();
         scroll_area.show_rows(&mut list, row_height, self.queue.len(), |ui, rows| {
             ui.set_clip_rect(ui.clip_rect().intersect(viewport));
             ui.visuals_mut().override_text_color = Some(p.muted);
@@ -137,9 +148,28 @@ impl Tenka {
                 }
                 let [file, original, output, buttons] = columns.cells(row);
                 let entry = &self.queue[index];
+                if let Some((id, start)) = jump
+                    && id == jump_id.with(&entry.input.key)
+                {
+                    let opacity = ((start + 1.6 - now) / 0.4).min(1.0) as f32;
+                    let color = if entry.status.failure().is_some() {
+                        ui.visuals().error_fg_color
+                    } else {
+                        p.secondary
+                    }
+                    .gamma_multiply(opacity);
+                    ui.painter().rect(
+                        row,
+                        8,
+                        color.gamma_multiply(0.1),
+                        Stroke::new(1.5, color),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.ctx()
+                        .request_repaint_after_secs((start + 1.2 - now).max(0.0) as f32);
+                }
                 let path = &entry.input.path;
                 let is_file = !matches!(entry.status, Status::ScanFailed { .. });
-                let result = entry.status.output();
                 let mut name_rect =
                     file.shrink2(vec2(if columns.compact { 6.0 } else { 12.0 }, 0.0));
                 let size = if columns.compact {
@@ -165,14 +195,18 @@ impl Tenka {
                         p.muted,
                     );
                 }
-                if is_file
-                    && ui
+                if is_file {
+                    let preview = ui
                         .interact(thumb, ui.scope_id().with("preview"), Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(self.label(273))
-                        .clicked()
-                {
-                    action = Some(RowAction::Info(path.clone(), Source::Original));
+                        .on_hover_text(self.label(273));
+                    preview.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, self.label(273))
+                    });
+                    theme::focus_ring(ui, &preview, 7);
+                    if preview.clicked() {
+                        action = Some(RowAction::Info(path.clone(), Source::Original));
+                    }
                 }
                 name_rect.min.x = thumb.right() + if columns.compact { 8.0 } else { 14.0 };
                 let dimensions = self
@@ -180,7 +214,9 @@ impl Tenka {
                     .dimensions(path)
                     .or_else(|| entry.size.get()?.dimensions);
                 file_label(ui, name_rect, entry, dimensions, &self.catalog);
-                let bytes = result
+                let bytes = entry
+                    .status
+                    .output()
                     .map(|c| c.source_bytes as u64)
                     .or_else(|| entry.size.get()?.bytes);
                 let before = bytes
@@ -193,7 +229,9 @@ impl Tenka {
                         .color(p.secondary),
                 )
                 .on_hover_text(before);
-                if let Some(output) = output_cell(ui, output, &entry.status, &self.catalog) {
+                if let Some(output) =
+                    output_cell(ui, output, &entry.status, &self.catalog, stopping)
+                {
                     action = Some(output);
                 }
                 let step = buttons.width() / 3.0;
@@ -203,8 +241,19 @@ impl Tenka {
                         vec2(28.0, 28.0),
                     )
                 };
+                let previous = entry.status.output().is_none();
+                let result = entry
+                    .status
+                    .output()
+                    .or_else(|| self.previous_output(index));
                 if let Some(result) = result {
-                    let hint = self.label(if result.can_compare { 122 } else { 242 });
+                    let hint = self.label(if !result.can_compare {
+                        242
+                    } else if previous {
+                        315
+                    } else {
+                        122
+                    });
                     if ui
                         .place(button(0.0), |ui: &mut Ui| {
                             icons::compare(ui, hint, result.can_compare)
@@ -229,6 +278,7 @@ impl Tenka {
                     egui::WidgetInfo::labeled(egui::Role::Button, true, self.label(272))
                 });
                 icons::draw(ui, more.rect.center(), Glyph::More, p.muted);
+                theme::focus_ring(ui, &more, 7);
                 popup(
                     egui::Popup::menu(&more)
                         .align(egui::RectAlign::BOTTOM_END)
@@ -244,14 +294,41 @@ impl Tenka {
                         }
                         if let Some(result) = result {
                             ui.separator();
-                            if menu_item(ui, Glyph::Info, self.label(274)).clicked() {
+                            if menu_item(
+                                ui,
+                                Glyph::Info,
+                                self.label(if previous { 313 } else { 274 }),
+                            )
+                            .clicked()
+                            {
                                 action = Some(RowAction::Info(result.path.clone(), Source::Result));
                             }
-                            if menu_item(ui, Glyph::FolderOpen, self.label(70)).clicked() {
+                            if menu_item(
+                                ui,
+                                Glyph::FolderOpen,
+                                self.label(if previous { 314 } else { 70 }),
+                            )
+                            .clicked()
+                            {
                                 action = Some(RowAction::Reveal(result.path.clone()));
                             }
                         }
                         ui.separator();
+                        if matches!(entry.status, Status::Done(Ok(_))) {
+                            let repeatable = entry.repeatable(self.folder.as_deref(), None);
+                            let again = ui
+                                .add_enabled_ui(allow_reconvert && repeatable, |ui| {
+                                    menu_item(ui, Glyph::Reset, self.label(310))
+                                })
+                                .inner;
+                            if again.clicked() {
+                                action = Some(RowAction::Reconvert(index));
+                            } else if !repeatable {
+                                again.on_disabled_hover_text(
+                                    self.label(if self.folder.is_some() { 265 } else { 271 }),
+                                );
+                            }
+                        }
                         if ui
                             .add_enabled_ui(!busy, |ui| {
                                 menu_item(ui, Glyph::Trash, self.label(121))
@@ -286,6 +363,9 @@ impl Tenka {
             ui.ctx().request_repaint();
         }
         match action {
+            Some(RowAction::Reconvert(index)) if allow_reconvert => {
+                self.reconvert_entry(ui.ctx(), index);
+            }
             Some(RowAction::Remove(index)) if !busy => {
                 self.remove_entry(index);
                 ui.ctx().request_repaint();
@@ -349,7 +429,13 @@ fn file_label(
     }
 }
 
-fn output_cell(ui: &mut Ui, area: Rect, status: &Status, catalog: &Catalog) -> Option<RowAction> {
+fn output_cell(
+    ui: &mut Ui,
+    area: Rect,
+    status: &Status,
+    catalog: &Catalog,
+    stopping: bool,
+) -> Option<RowAction> {
     let p = Palette::new(ui);
     let area = area.shrink2(vec2(7.0, 0.0));
     let mut origin = area.left_center() + vec2(8.0, 0.0);
@@ -360,25 +446,39 @@ fn output_cell(ui: &mut Ui, area: Rect, status: &Status, catalog: &Catalog) -> O
         } else {
             p.success
         };
-        let stacked = area.width() < 170.0;
+        let stacked = area.width() < 215.0;
         if stacked {
             origin.y -= 12.0;
         }
         icons::draw(ui, origin, Glyph::Check, color);
         let badge = Rect::from_min_size(
             if stacked {
-                pos2(area.left() + 19.0, area.center().y + 2.0)
+                pos2(
+                    (area.left() + 63.0).min(area.right() - 54.0),
+                    area.center().y + 2.0,
+                )
             } else {
-                pos2(area.left() + 116.0, origin.y - 12.0)
+                pos2(area.left() + 161.0, origin.y - 12.0)
             },
             vec2(54.0, 24.0),
         );
+        let format = badge
+            .translate(vec2(-44.0, 0.0))
+            .with_max_x(badge.left() - 4.0);
+        if let Some(ext) = result.path.extension().and_then(|ext| ext.to_str()) {
+            label(
+                ui,
+                format,
+                theme::text(format!(".{ext}"), 12.0, 530.0).color(p.secondary),
+            )
+            .on_hover_text(display_path(ui, &result.path));
+        }
         let value = line(area, origin.y - 11.0, 22.0)
             .with_min_x(area.left() + if stacked { 19.0 } else { 24.0 });
         let value = if stacked {
             value
         } else {
-            value.with_max_x(badge.left() - 4.0)
+            value.with_max_x(format.left() - 4.0)
         };
         let mut child = ui.new_child(
             UiBuilder::new()
@@ -401,6 +501,14 @@ fn output_cell(ui: &mut Ui, area: Rect, status: &Status, catalog: &Catalog) -> O
             )
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(display_path(ui, &result.path));
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                response.rect.expand(1.0),
+                4,
+                Stroke::new(2.0, p.ink),
+                egui::StrokeKind::Outside,
+            );
+        }
         if response.clicked() {
             action = Some(RowAction::Info(result.path.clone(), Source::Result));
         }
@@ -430,6 +538,7 @@ fn output_cell(ui: &mut Ui, area: Rect, status: &Status, catalog: &Catalog) -> O
     }
     let (id, detail, color) = match status {
         Status::Pending => (24, 24, p.muted),
+        Status::Running if stopping => (311, 311, p.ink),
         Status::Running => (25, 25, p.ink),
         Status::Excluded => (266, 265, p.muted),
         Status::Done(Ok(None)) => (141, 107, p.muted),
@@ -478,6 +587,31 @@ fn size_change(output: &Conversion) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{render_ui, text_position};
+
+    #[test]
+    fn result_extension_is_visible_next_to_savings_at_both_widths() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let catalog = Catalog::new("en");
+        for width in [112.0, 260.0] {
+            let area = Rect::from_min_size(pos2(24.0, 20.0), vec2(width, 64.0));
+            let status = Status::Done(Ok(Some(Conversion {
+                path: "photo.webp".into(),
+                can_compare: true,
+                source_bytes: 2048,
+                bytes: 1024,
+            })));
+            let frame = render_ui(&ctx, Default::default(), |ui| {
+                output_cell(ui, area, &status, &catalog, false);
+            });
+            let extension = text_position(&frame, ".webp").unwrap();
+            let savings = text_position(&frame, "−50%").unwrap();
+            assert!(extension.x < savings.x && area.contains(extension) && area.contains(savings));
+            assert!(text_position(&frame, "1.0 KiB").is_some());
+        }
+    }
+
     #[test]
     fn divider_keeps_names_and_results_visible_at_both_limits() {
         for width in [453.0, 470.0, 599.0, 600.0, 710.0, 1400.0] {

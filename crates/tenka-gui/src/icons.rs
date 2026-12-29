@@ -207,14 +207,35 @@ pub(crate) fn empty_art(ui: &Ui, rect: Rect) {
     painter.circle_stroke(at(20, 84), 2.0 * scale, stroke);
 }
 
-pub(crate) fn globe(ui: &mut Ui, label: &str) -> Response {
+pub(crate) fn globe(ui: &mut Ui, label: &str, auto: bool) -> Response {
     let response = icon_button(ui, label);
     let center = response.rect.center();
     let painter = ui.painter();
     let stroke = Stroke::new(1.3, ui.visuals().text_color());
-    painter.circle_stroke(center, 8.0, stroke);
-    painter.line_segment([center - vec2(8.0, 0.0), center + vec2(8.0, 0.0)], stroke);
-    painter.add(Shape::ellipse_stroke(center, vec2(3.5, 8.0), stroke));
+    if auto {
+        painter.circle_stroke(center, 9.0, stroke);
+        painter.add(Shape::ellipse_stroke(center, vec2(6.5, 9.0), stroke));
+        for side in [-1.0, 1.0] {
+            painter.line_segment(
+                [
+                    center + vec2(5.0 * side, 0.0),
+                    center + vec2(9.0 * side, 0.0),
+                ],
+                stroke,
+            );
+        }
+        painter.text(
+            center,
+            eframe::egui::Align2::CENTER_CENTER,
+            "A",
+            eframe::egui::FontId::new(13.0, crate::theme::heading()),
+            stroke.color,
+        );
+    } else {
+        painter.circle_stroke(center, 8.0, stroke);
+        painter.line_segment([center - vec2(8.0, 0.0), center + vec2(8.0, 0.0)], stroke);
+        painter.add(Shape::ellipse_stroke(center, vec2(3.5, 8.0), stroke));
+    }
     response
 }
 
@@ -270,10 +291,27 @@ pub(crate) fn compare(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     .inner
 }
 
-pub(crate) fn errors(ui: &mut Ui, label: &str) -> Response {
-    let response = icon_button(ui, label);
-    let center = response.rect.center();
+pub(crate) fn errors(ui: &mut Ui, label: &str, count: usize) -> Response {
+    let text = count.to_string();
+    let width = (text.len() as f32 * 9.0 + 34.0).min(ui.available_width());
+    let response = ui.add(
+        Button::new("")
+            .min_size(vec2(width, 26.0))
+            .frame_when_inactive(false),
+    );
+    response.widget_info(|| {
+        WidgetInfo::labeled(Role::Button, ui.is_enabled(), format!("{label} · {count}"))
+    });
+    let response = response.on_hover_text(label);
+    let center = response.rect.right_center() - vec2(14., 0.);
     let painter = ui.painter();
+    painter.text(
+        center - vec2(15., 0.),
+        eframe::egui::Align2::RIGHT_CENTER,
+        text,
+        eframe::egui::FontId::new(14., crate::theme::medium()),
+        ui.visuals().error_fg_color,
+    );
     painter.circle_filled(center, 9.0, ui.visuals().error_fg_color);
     let mark = ui.visuals().panel_fill;
     painter.line_segment(
@@ -281,6 +319,7 @@ pub(crate) fn errors(ui: &mut Ui, label: &str) -> Response {
         Stroke::new(1.7_f32, mark),
     );
     painter.circle_filled(center + vec2(0.0, 4.0), 1.0, mark);
+    crate::theme::focus_ring(ui, &response, 8);
     response
 }
 
@@ -345,5 +384,6 @@ fn icon_button(ui: &mut Ui, label: &str) -> Response {
             .frame_when_inactive(false),
     );
     response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
+    crate::theme::focus_ring(ui, &response, 7);
     response.on_hover_text(label)
 }

@@ -141,7 +141,10 @@ fn run() -> eframe::Result {
         options,
         Box::new(|context| {
             #[cfg(target_os = "linux")]
-            window_shape::install(context);
+            {
+                window_shape::install(context);
+                file_drop::install(context);
+            }
             Ok(Box::new(Tenka::new(context)))
         }),
     )
@@ -177,10 +180,34 @@ impl Status {
     }
 }
 
+#[derive(Default)]
+struct History {
+    settings: Option<(OutputFormat, OptimizationMode)>,
+    previous: Option<Conversion>,
+    failed_in: Option<u64>,
+}
+
 struct QueueEntry {
+    history: History,
     input: InputFile,
     size: Arc<OnceLock<InputSize>>,
     status: Status,
+}
+
+impl QueueEntry {
+    fn repeatable(
+        &self,
+        destination: Option<&Path>,
+        changed: Option<(OutputFormat, OptimizationMode)>,
+    ) -> bool {
+        matches!(self.status, Status::Done(Ok(_)))
+            && destination.is_some_and(|folder| !self.input.is_nested_output(folder))
+            && changed.is_none_or(|settings| {
+                self.history
+                    .settings
+                    .is_some_and(|previous| previous != settings)
+            })
+    }
 }
 
 struct Batch {
@@ -244,8 +271,13 @@ struct Tenka {
     mode: OptimizationMode,
     folder_failure: Option<Failure>,
     folder_requests: Vec<Receiver<Result<(), Failure>>>,
-    folder_picker: Option<(Receiver<Option<PathBuf>>, bool)>,
-    add_dialog: Option<Receiver<Vec<PathBuf>>>,
+    folder_picker: Option<(jobs::Picker<Option<PathBuf>>, bool)>,
+    add_dialog: Option<jobs::Picker<Vec<PathBuf>>>,
+    notice: Option<(u16, Instant)>,
+    stopped: Option<(usize, usize, Instant)>,
+    batch_id: u64,
+    batch_error_filter: Option<u64>,
+    completed_errors: usize,
     worker: Option<Batch>,
     batch_summary: Summary,
     completed_summary: Option<Summary>,
@@ -274,7 +306,6 @@ impl Tenka {
         };
         context.egui_ctx.set_theme(theme);
         theme::install_fonts(&context.egui_ctx);
-        theme::apply_light_text_contrast(&context.egui_ctx);
         for appearance in [egui::Theme::Light, egui::Theme::Dark] {
             context.egui_ctx.style_mut_of(appearance, |style| {
                 style.spacing.item_spacing = egui::vec2(10.0, 8.0);
@@ -340,6 +371,11 @@ impl Tenka {
             completed_summary: None,
             completion_dialog: Default::default(),
             open_batch_errors: false,
+            batch_id: 0,
+            batch_error_filter: None,
+            completed_errors: 0,
+            notice: None,
+            stopped: None,
             comparison_windows: Vec::new(),
             comparison_failure: None,
         }
@@ -400,16 +436,62 @@ impl Tenka {
         self.reindex();
     }
 
+    fn clear_feedback(&mut self) {
+        self.notice = None;
+        self.stopped = None;
+        self.comparison_failure = None;
+        self.batch_error_filter = None;
+        self.open_batch_errors = false;
+    }
+
+    fn notify(&mut self, message: u16) {
+        self.stopped = None;
+        self.notice = Some((message, Instant::now()));
+    }
+
+    fn show_notice(&mut self, ctx: &Context) {
+        let (message, started) = if let Some((saved, remaining, time)) = self.stopped {
+            (
+                format!(
+                    "{} · {} {} · {} {}",
+                    self.label(408),
+                    self.label(409),
+                    saved,
+                    self.label(68),
+                    remaining
+                ),
+                time,
+            )
+        } else if let Some((id, time)) = self.notice {
+            (self.label(id).to_owned(), time)
+        } else {
+            return;
+        };
+        let Some(left) = Duration::from_secs(3).checked_sub(started.elapsed()) else {
+            self.notice = None;
+            self.stopped = None;
+            return;
+        };
+        ctx.request_repaint_after(left);
+        egui::Area::new(egui::Id::unique("queue_notice"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0., -18.))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.set_max_width((ctx.content_rect().width() - 72.).max(100.));
+                egui::Frame::popup(ui.style())
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.label(
+                            theme::text(message, 14., 540.).color(workspace::Palette::new(ui).ink),
+                        );
+                    });
+            });
+    }
+
     fn conversion_errors(&mut self, ui: &mut Ui, area: Rect) {
         let open = std::mem::take(&mut self.open_batch_errors);
-        let errors = self.queue.iter().enumerate().filter_map(|(index, entry)| {
-            entry
-                .status
-                .failure()
-                .map(|error| (index, entry.input.path.as_path(), error))
-        });
-        let count = self.errors;
-        if count == 0 {
+        if self.errors == 0 {
             return;
         }
         let button = ui
@@ -417,14 +499,13 @@ impl Tenka {
                 egui::UiBuilder::new()
                     .max_rect(area)
                     .layout(egui::Layout::right_to_left(egui::Align::Center)),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    let button = icons::errors(ui, self.label(124));
-                    ui.colored_label(ui.visuals().error_fg_color, count.to_string());
-                    button
-                },
+                |ui| icons::errors(ui, self.label(124), self.errors),
             )
             .inner;
+        if button.clicked() {
+            self.batch_error_filter = None;
+        }
+        let mut copied = false;
         let id = ui.make_persistent_id("conversion_errors_popup");
         if open {
             egui::Popup::open_id(ui.ctx(), id);
@@ -436,16 +517,42 @@ impl Tenka {
                 .gap(6.0)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
             440.0,
-            |ui| self.error_panel(ui, &errors.collect::<Vec<_>>()),
+            |ui| {
+                let errors = self
+                    .queue
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, entry)| {
+                        if self.batch_error_filter.is_some()
+                            && entry.history.failed_in != self.batch_error_filter
+                        {
+                            return None;
+                        }
+                        entry
+                            .status
+                            .failure()
+                            .map(|error| (index, entry.input.path.as_path(), error))
+                    })
+                    .collect::<Vec<_>>();
+                self.error_panel(ui, &errors, &mut copied)
+            },
         )
         .flatten();
+        if copied {
+            self.notify(400);
+        }
         if let Some(index) = jump {
             self.queue_jump = Some(index);
             ui.ctx().request_repaint();
         }
     }
 
-    fn error_panel(&self, ui: &mut Ui, errors: &[(usize, &Path, &Failure)]) -> Option<usize> {
+    fn error_panel(
+        &self,
+        ui: &mut Ui,
+        errors: &[(usize, &Path, &Failure)],
+        copied: &mut bool,
+    ) -> Option<usize> {
         const ROW_HEIGHT: f32 = 54.0;
         let p = workspace::Palette::new(ui);
         let red = ui.visuals().error_fg_color;
@@ -453,7 +560,20 @@ impl Tenka {
             ui.add_space(6.0);
             let (_, mark) = ui.allocate_space(egui::vec2(20.0, 36.0));
             icons::draw(ui, mark.center(), icons::Glyph::Alert, red);
-            ui.label(theme::text(self.label(124), 16.0, 620.0).color(p.ink));
+            ui.label(
+                theme::text(
+                    self.label(
+                        if self.batch_error_filter.is_some() && self.errors > errors.len() {
+                            410
+                        } else {
+                            124
+                        },
+                    ),
+                    16.0,
+                    620.0,
+                )
+                .color(p.ink),
+            );
             let count = errors.len().to_string();
             let width = count.len() as f32 * 9.0 + 15.0;
             let (badge, _) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
@@ -472,6 +592,7 @@ impl Tenka {
                         .collect::<Vec<_>>()
                         .join("\n");
                     ui.ctx().copy_text(text);
+                    *copied = true;
                 }
             });
         });
@@ -540,7 +661,7 @@ impl Tenka {
             context,
             egui::Id::unique("conversion_summary"),
             true,
-            |ui| summary.show(ui, &self.catalog, self.errors),
+            |ui| summary.show(ui, &self.catalog, self.completed_errors),
         ) else {
             return;
         };
@@ -552,7 +673,9 @@ impl Tenka {
                 .push(jobs::open_folder(context, folder.to_owned()));
         }
         self.open_batch_errors = matches!(action, summary::Action::Errors);
+        self.batch_error_filter = self.open_batch_errors.then_some(self.batch_id);
         self.completed_summary = None;
+        self.batch_id += 1;
     }
 
     fn output_dialog_directory(&self) -> Option<&Path> {
@@ -578,7 +701,14 @@ impl Tenka {
         if let Some((receiver, start_after_pick)) = &self.folder_picker {
             let start_after_pick = *start_after_pick;
             match receiver.try_recv() {
-                Ok(Some(folder)) => {
+                Ok(Ok(Some(folder))) => {
+                    if self
+                        .folder
+                        .as_ref()
+                        .is_some_and(|previous| previous != &folder)
+                    {
+                        self.notify(405);
+                    }
                     self.folder_picker = None;
                     self.folder = Some(folder);
                     self.exclude_output();
@@ -592,18 +722,32 @@ impl Tenka {
                     }
                     context.request_repaint();
                 }
-                Ok(None) | Err(TryRecvError::Disconnected) => self.folder_picker = None,
+                Ok(Ok(None)) => self.folder_picker = None,
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                    self.folder_picker = None;
+                    self.folder_failure = Some(jobs::picker_failure());
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(receiver) = &self.add_dialog {
             match receiver.try_recv() {
-                Ok(paths) => {
+                Ok(Ok(paths)) => {
                     self.add_dialog = None;
+                    if self
+                        .folder_failure
+                        .as_ref()
+                        .is_some_and(|error| error.label == 258)
+                    {
+                        self.folder_failure = None;
+                    }
                     self.scan_paths(paths);
                 }
                 Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => self.add_dialog = None,
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                    self.add_dialog = None;
+                    self.folder_failure = Some(jobs::picker_failure());
+                }
             }
         }
     }
@@ -622,6 +766,49 @@ impl Tenka {
             });
     }
 
+    fn can_reconvert(&self) -> bool {
+        self.queue
+            .iter()
+            .any(|entry| entry.repeatable(self.folder.as_deref(), Some((self.format, self.mode))))
+    }
+
+    fn previous_output(&self, index: usize) -> Option<&Conversion> {
+        self.queue[index].history.previous.as_ref()
+    }
+
+    fn reconvert(&mut self, context: &Context) {
+        self.repeat(context, None);
+    }
+
+    fn reconvert_entry(&mut self, context: &Context, index: usize) {
+        self.repeat(context, Some(index));
+    }
+
+    fn repeat(&mut self, context: &Context, selected: Option<usize>) {
+        if self.worker.is_some()
+            || self.scans_pending != 0
+            || self.pending != 0
+            || self.folder_picker.is_some()
+            || self.add_dialog.is_some()
+        {
+            return;
+        }
+        let settings = selected.is_none().then_some((self.format, self.mode));
+        for (index, entry) in self.queue.iter_mut().enumerate() {
+            if selected.is_some_and(|i| i != index)
+                || !entry.repeatable(self.folder.as_deref(), settings)
+            {
+                continue;
+            }
+            if let Status::Done(Ok(Some(previous))) =
+                std::mem::replace(&mut entry.status, Status::Pending)
+            {
+                entry.history.previous = Some(previous);
+            }
+        }
+        self.start_conversion(context);
+    }
+
     fn start_conversion(&mut self, context: &Context) {
         let Some(folder) = self.folder.clone() else {
             return;
@@ -631,6 +818,7 @@ impl Tenka {
             return;
         }
         self.folder_failure = None;
+        self.stopped = None;
         let entries: Vec<_> = self
             .queue
             .iter()
@@ -658,6 +846,24 @@ impl Tenka {
             ),
             cancelled,
         });
+    }
+
+    fn handle_drop(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.worker.is_some() {
+            self.notify(401);
+        } else if self.folder_picker.is_some()
+            || self.add_dialog.is_some()
+            || self.completed_summary.is_some()
+            || self.about.is_open()
+            || self.image_info.is_open()
+        {
+            self.notify(402);
+        } else {
+            self.scan_paths(paths);
+        }
     }
 
     fn scan_paths(&mut self, paths: Vec<PathBuf>) {
@@ -758,9 +964,28 @@ impl Tenka {
                 .files
                 .retain(|file| !self.removed.contains(&file.key));
         }
+        if !scanned.retry && scanned.failures.is_empty() {
+            if scanned.files.is_empty() {
+                self.notify(403);
+            } else if scanned
+                .files
+                .iter()
+                .all(|file| self.known.contains(&file.key))
+            {
+                self.queue_jump = self
+                    .queue
+                    .iter()
+                    .position(|row| row.input.key == scanned.files[0].key);
+                self.notify(404);
+            }
+        }
         self.add_inputs(scanned.files);
         self.queue
             .extend(scanned.failures.into_iter().map(|failure| QueueEntry {
+                history: History {
+                    failed_in: Some(self.batch_id),
+                    ..Default::default()
+                },
                 input: failure.input,
                 size: Arc::new(OnceLock::new()),
                 status: Status::ScanFailed {
@@ -779,6 +1004,7 @@ impl Tenka {
                 self.known.insert(input.key.clone())
             })
             .map(|input| QueueEntry {
+                history: History::default(),
                 input,
                 size: Arc::new(OnceLock::new()),
                 status: Status::Pending,
@@ -802,6 +1028,14 @@ impl Tenka {
             && self.pending_count() == 0
             && self.batch_summary.attempted() > 0
         {
+            self.completed_errors = self
+                .queue
+                .iter()
+                .filter(|entry| {
+                    entry.history.failed_in == Some(self.batch_id)
+                        && entry.status.failure().is_some()
+                })
+                .count();
             self.completed_summary = Some(std::mem::take(&mut self.batch_summary));
         }
     }
@@ -826,10 +1060,23 @@ impl Tenka {
                         self.saved_bytes += output.savings();
                     }
                     self.batch_summary.record(&result);
-                    self.queue[index].status = Status::Done(result);
+                    let entry = &mut self.queue[index];
+                    entry.history.failed_in = result.is_err().then_some(self.batch_id);
+                    if result.is_ok() {
+                        entry.history.settings = Some((self.format, self.mode));
+                    }
+                    if matches!(result, Ok(Some(_))) {
+                        entry.history.previous = None;
+                    }
+                    entry.status = Status::Done(result);
                 }
                 Ok(Event::Interrupted(index)) => self.queue[index].status = Status::Pending,
                 Ok(Event::Finished(elapsed)) => {
+                    if worker.cancelled.load(Ordering::Relaxed) && self.pending > 0 {
+                        self.stopped =
+                            Some((self.batch_summary.converted, self.pending, Instant::now()));
+                        self.notice = None;
+                    }
                     self.batch_summary.elapsed += elapsed;
                     self.worker = None;
                     self.finish_summary();
@@ -845,6 +1092,7 @@ impl Tenka {
                                 detail: String::new(),
                             });
                             self.batch_summary.record(&failed);
+                            entry.history.failed_in = Some(self.batch_id);
                             entry.status = Status::Done(failed);
                             conversion = true;
                         }
@@ -923,11 +1171,8 @@ impl eframe::App for Tenka {
         let context = &ui.ctx().clone();
         self.window_size.update(context);
         self.system_theme.apply(context, self.theme);
+        self.handle_drop(take_dropped_paths(context));
         self.poll_dialogs(context);
-        let dropped = take_dropped_paths(context);
-        if self.worker.is_none() {
-            self.scan_paths(dropped);
-        }
         self.poll_scans(context);
         self.poll_worker();
         self.poll_folder_requests();
@@ -957,6 +1202,7 @@ impl eframe::App for Tenka {
             }
         }
         self.image_info.show(context, &self.catalog);
+        self.show_notice(context);
         self.poll_comparison_windows(context);
     }
 
@@ -1188,6 +1434,167 @@ mod tests {
     }
 
     #[test]
+    fn screen_reader_receives_language_and_active_format_and_wayland_offers_a_button() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.catalog = Catalog::new("en");
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("file_drop"), false));
+        let frame = render_ui(
+            &ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, MAIN_WINDOW_SIZE)),
+                ..Default::default()
+            },
+            |ui| app.show_convert(ui),
+        );
+        assert!(text_position(&frame, app.label(406)).is_some());
+        assert!(text_position(&frame, app.label(277)).is_none());
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Language · System"))
+        );
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("JPEG XL")
+                    && node.toggled() == Some(egui::accesskit::Toggled::True))
+        );
+    }
+
+    #[test]
+    fn only_the_automatic_language_has_an_a_on_the_globe() {
+        let ctx = Context::default();
+        let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let mut render = |events| {
+            let frame = render_ui(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, MAIN_WINDOW_SIZE)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.show_convert(ui),
+            );
+            (app.language.clone(), text_position(&frame, "A"))
+        };
+        let (_, mark) = render(vec![]);
+        let pos = mark.unwrap();
+        for choice in ["en", "ru", "system"] {
+            render(click(pos));
+            let (language, mark) = render(vec![]);
+            assert_eq!(language, choice);
+            assert_eq!(mark.is_some(), choice == "system");
+        }
+    }
+
+    #[test]
+    fn adding_files_reports_duplicates_empty_folders_and_blocked_drops() {
+        let ctx = Context::default();
+        let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let path = PathBuf::from("first.png");
+        let scanned = |files| ScannedInputs {
+            files,
+            roots: vec![],
+            failures: vec![],
+            retry: false,
+        };
+        app.apply_scan(scanned(vec![]));
+        assert_eq!(app.notice.unwrap().0, 403);
+        app.add_inputs([InputFile::from(path.clone())]);
+        app.apply_scan(scanned(vec![InputFile::from(path)]));
+        assert_eq!(app.notice.unwrap().0, 404);
+        assert_eq!(app.queue_jump, Some(0));
+        assert_eq!(app.queue.len(), 1);
+
+        let (send, receive) = std::sync::mpsc::channel();
+        app.folder_picker = Some((receive, true));
+        app.handle_drop(vec!["second.png".into()]);
+        assert_eq!(app.scans_pending, 0);
+        assert_eq!(app.notice.unwrap().0, 402);
+        send.send(Ok(None)).unwrap();
+        app.poll_dialogs(&ctx);
+        assert!(app.folder_failure.is_none() && app.worker.is_none());
+        let (send, receive) = std::sync::mpsc::channel();
+        app.add_dialog = Some(receive);
+        send.send(Err(jobs::picker_failure())).unwrap();
+        app.poll_dialogs(&ctx);
+        assert_eq!(app.folder_failure.as_ref().unwrap().label, 258);
+
+        app.completed_summary = Some(Summary::default());
+        app.handle_drop(vec!["third.png".into()]);
+        app.completed_summary = None;
+        app.about.open();
+        app.handle_drop(vec!["fourth.png".into()]);
+        assert_eq!(app.scans_pending, 0);
+        assert_eq!(app.pending, 1);
+    }
+
+    #[test]
+    fn repeating_a_conversion_preserves_the_previous_result_and_reports_blocked_drops() {
+        let ctx = Context::default();
+        let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let temp = tempfile::tempdir().unwrap();
+        let previous = temp.path().join("photo.jxl");
+        std::fs::write(&previous, b"saved").unwrap();
+        app.folder = Some(temp.path().to_owned());
+        app.add_inputs([InputFile::from(temp.path().join("missing.png"))]);
+        app.queue[0].status = Status::Done(Ok(Some(Conversion {
+            source_bytes: 20,
+            bytes: 5,
+            can_compare: true,
+            path: previous.clone(),
+        })));
+        app.queue[0].history.settings = Some((app.format, app.mode));
+        app.reindex();
+        assert!(!app.can_reconvert());
+        app.format = OutputFormat::Webp;
+        assert!(app.can_reconvert());
+        app.reconvert(&ctx);
+        app.handle_drop(vec![temp.path().join("extra.png")]);
+        assert_eq!(app.notice.unwrap().0, 401);
+        assert_eq!(app.scans_pending, 0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.worker.is_some() && Instant::now() < deadline {
+            app.poll_worker();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.errors, 1);
+        assert_eq!(app.previous_output(0).unwrap().path, previous);
+        assert_eq!(std::fs::read(previous).unwrap(), b"saved");
+    }
+
+    #[test]
+    fn earlier_errors_are_not_reported_again_after_a_successful_batch() {
+        let ctx = Context::default();
+        let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.add_inputs(["bad.jpg", "ok.png"].map(|file| InputFile::from(PathBuf::from(file))));
+        app.queue[0].status = Status::Done(Err(Failure {
+            label: 48,
+            detail: String::new(),
+        }));
+        app.queue[0].history.failed_in = Some(0);
+        app.batch_id = 1;
+        app.queue[1].status = Status::Done(Ok(None));
+        app.batch_summary.record(&Ok(None));
+        app.reindex();
+        app.finish_summary();
+        assert_eq!(app.errors, 1);
+        assert_eq!(app.completed_errors, 0);
+        let mut render = || {
+            render_ui(&ctx, RawInput::default(), |ui| {
+                app.show_completion(ui.ctx())
+            })
+        };
+        render();
+        let frame = render();
+        assert!(text_position(&frame, app.label(135)).is_some());
+        assert!(text_position(&frame, &format!("{} · 1", app.label(124))).is_none());
+    }
+
+    #[test]
     fn about_opens_from_the_header_and_hides_window_settings_behind_the_logo() {
         use eframe::App as _;
 
@@ -1216,14 +1623,7 @@ mod tests {
                 ToolsPosition::Left => assert!(tools < center),
                 ToolsPosition::Center => assert!((tools - center).abs() <= 18.0),
                 ToolsPosition::Right => {
-                    let globe = frame
-                        .shapes
-                        .iter()
-                        .find_map(|shape| match &shape.shape {
-                            Shape::Circle(circle) if circle.radius == 8.0 => Some(circle.center.x),
-                            _ => None,
-                        })
-                        .unwrap();
+                    let globe = text_position(frame, "A").expect("automatic language").x;
                     assert!(tools > center && tools < globe && globe - tools < 150.0);
                 }
             }
@@ -1295,21 +1695,22 @@ mod tests {
             "1080",
             "720",
             "Use uppercase app title",
-            "Center Compare",
-            "Compare on the left",
+            "Compare position",
+            "Left",
+            "Center",
+            "Right",
             "Reset",
         ] {
             assert!(text_position(&settings, label).is_some(), "{label}");
         }
         assert!(text_position(&settings, "Quality and format on the left").is_none());
         for (option, position) in [
-            ("Center Compare", ToolsPosition::Center),
-            ("Compare on the left", ToolsPosition::Left),
-            ("Compare on the left", ToolsPosition::Right),
-            ("Compare on the left", ToolsPosition::Left),
-            ("Center Compare", ToolsPosition::Center),
-            ("Center Compare", ToolsPosition::Right),
-            ("Compare on the left", ToolsPosition::Left),
+            ("Center", ToolsPosition::Center),
+            ("Left", ToolsPosition::Left),
+            ("Right", ToolsPosition::Right),
+            ("Center", ToolsPosition::Center),
+            ("Center", ToolsPosition::Center),
+            ("Left", ToolsPosition::Left),
         ] {
             let frame = render(Vec::new());
             render(click(text_position(&frame, option).unwrap()));
@@ -1483,6 +1884,7 @@ mod tests {
         let ctx = Context::default();
         let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
         app.queue.push(QueueEntry {
+            history: History::default(),
             input: InputFile::from(PathBuf::from("source.jpg")),
             size: Arc::new(OnceLock::new()),
             status: Status::Done(Ok(Some(Conversion {
@@ -1543,6 +1945,7 @@ mod tests {
         app.catalog = Catalog::new("en");
         app.queue = (0..32)
             .map(|index| QueueEntry {
+                history: History::default(),
                 input: InputFile::from(PathBuf::from(format!("image-{index}.jpg"))),
                 size: Arc::new(OnceLock::new()),
                 status: if index == 31 {
@@ -1575,11 +1978,14 @@ mod tests {
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
-                Shape::Circle(circle) if circle.radius == 9.0 => Some(circle.center),
+                Shape::Circle(circle) if circle.radius == 9.0 && circle.center.y > 200.0 => {
+                    Some(circle.center)
+                }
                 _ => None,
             })
             .unwrap();
-        render(click(toggle));
+        // The number and the adjacent alert mark form one target.
+        render(click(toggle - egui::vec2(19., 0.)));
         let popup = render(Vec::new());
         let error = text_position(&popup, "[E51] Image exceeds input limits").unwrap();
         render(click(error));
@@ -1751,7 +2157,7 @@ mod tests {
         };
         let before = value_x("2.0 KiB");
         let after = value_x("1.0 KiB");
-        assert!(heading.x < center && heading.y < savings.y && savings.y < files.y);
+        assert!(heading.x < center && heading.y + 32.0 < savings.y && savings.y < files.y);
         assert!(sizes.x < before && before < after);
         let button = modal
             .shapes
@@ -1760,6 +2166,7 @@ mod tests {
                 Shape::Rect(rect)
                     if rect.fill == theme::CONVERT_ACCENT && rect.rect.contains(folder) =>
                 {
+                    assert!(shape.clip_rect.contains_rect(rect.rect));
                     Some(rect.rect)
                 }
                 _ => None,

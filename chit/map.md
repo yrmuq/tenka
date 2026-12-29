@@ -21,6 +21,7 @@
 - `crates/tenka-gui/src/image_info.rs` loads image and filesystem metadata, shows original and result details with expandable EXIF, and opens the previewed file in its default viewer.
 - `crates/tenka-gui/src/updates.rs` checks GitHub for a newer stable release when requested from About in stable builds. Development builds open GitHub Releases from About.
 - `crates/tenka-gui/src/jobs.rs` bridges the desktop interface to the library, scans imported folders, probes queued file sizes and dimensions, and handles file saving and desktop opening requests. Its codec error mapping is shared with `cli.rs` and both use the IDs in `docs/errors.md`.
+- `crates/tenka-gui/src/jobs/picker.rs` opens file and folder choosers off the UI thread, distinguishing Linux portal cancellation from a failed request and falling back to Zenity when the portal is unavailable.
 - `crates/tenka-gui/src/estimate.rs` estimates remaining batch time from input byte sizes, pixel counts, and recent conversion timings.
 - `crates/tenka-gui/src/summary.rs` accumulates conversion counts, saved output sizes, and active time across pause and resume, and displays the completion dialog.
 - `crates/tenka-gui/src/comparison_layout.rs` stores divider positions per image count and bounds dragging for the comparison grid. Each channel merges updated grids under a lock in its separate comparison storage and imports existing layouts from eframe.
@@ -30,7 +31,7 @@
 - `crates/tenka-gui/src/window_icon.rs` provides desktop icon metadata for standalone AppImages on Wayland and cleans up stale shadow launchers when an installed launcher exists.
 - `crates/tenka-gui/src/icons.rs` draws action icons and the empty queue illustration.
 - `assets/io.github.yrmuq.tenka.png` supplies the launcher and window icons and the logo in About. `assets/logo.webp` is the matching README logo.
-- `crates/tenka-gui/src/file_drop.rs` reads dropped file paths from egui for both windows.
+- `crates/tenka-gui/src/file_drop.rs` identifies the window backend for import hints and reads dropped file paths from egui for both windows.
 - `packaging/io.github.yrmuq.tenka.desktop` is the stable template. `packaging/channel.sh` selects the app identity and generates launchers and Flatpak metadata.
 - `packaging/check.sh`, `packaging/collect-notices.py`, `packaging/appimage/`, `packaging/flatpak/`, and `packaging/tests/gear-lever.sh` run workspace checks, build and verify the x86_64 AppImage and Flatpak packages, and test Gear Lever updates. The upgrade probe checks the channel-specific eframe settings file in an isolated data directory.
 - `.github/project.yml` declares Tenka's desktop profile, numbered dev builds, separate dev identity, package commands, Flatpak signing metadata, and version files for shared `yrmuq/.github` workflows.

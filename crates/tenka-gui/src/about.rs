@@ -102,6 +102,10 @@ pub struct About {
 }
 
 impl About {
+    pub fn is_open(&self) -> bool {
+        self.open || self.window_settings_open
+    }
+
     pub fn open(&mut self) {
         self.dialog = Default::default();
         self.open = true;
@@ -146,20 +150,55 @@ impl About {
         let result = self
             .dialog
             .show(context, egui::Id::unique("about_tenka"), true, |ui| {
-                ui.set_width(688.0);
+                crate::dialog::set_width(ui, 688.0);
                 ui.visuals_mut().hyperlink_color = if ui.visuals().dark_mode {
                     CONVERT_ACCENT
                 } else {
                     egui::Color32::from_rgb(162, 74, 0)
                 };
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icons::close(ui, catalog.text(142)).clicked() {
-                            ui.close_kind(egui::UiKind::Modal);
+                let compact =
+                    ui.available_width() < 688.0 || context.content_rect().height() < 660.0;
+                let logo_clicked = ui
+                    .horizontal(|ui| {
+                        let mut clicked = false;
+                        if compact {
+                            clicked = ui
+                                .add(
+                                    egui::Image::new(&logo.texture)
+                                        .fit_to_exact_size(egui::Vec2::splat(42.0))
+                                        .sense(egui::Sense::click()),
+                                )
+                                .clicked();
+                            ui.heading(crate::app_title(window.uppercase_title()));
                         }
-                    });
-                });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icons::close(ui, catalog.text(142)).clicked() {
+                                ui.close_kind(egui::UiKind::Modal);
+                            }
+                        });
+                        clicked
+                    })
+                    .inner;
                 ui.add_space(12.0);
+                if compact {
+                    let check = crate::dialog::body(ui, |ui| {
+                        let (check, _) = project_info(ui, catalog, checking);
+                        show_update_status(ui, catalog, checking, self.status.as_ref());
+                        for component in components() {
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(component.name);
+                                ui.hyperlink_to(component.upstream, component.url);
+                            });
+                            ui.label(catalog.translate(component.details));
+                        }
+                        check
+                    });
+                    if check {
+                        self.request = Some(updates::start(context));
+                    }
+                    return (logo_clicked && self.logo_taps.push(Instant::now())).then_some(true);
+                }
                 let area = ui.available_rect_before_wrap();
                 let inset = if layout.width > 0.0 {
                     ((area.width() - layout.width) * 0.5).max(0.0)
@@ -196,30 +235,10 @@ impl About {
                     egui::Rect::from_min_max(egui::pos2(project_left, project_top), area.max);
                 let (check_for_updates, license_y, table_top) = ui
                     .scope_builder(egui::UiBuilder::new().max_rect(project_area), |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(catalog.text(154));
-                            ui.hyperlink_to("GitHub", REPOSITORY);
-                        });
-                        let license = ui.horizontal(|ui| {
-                            ui.label(catalog.text(155));
-                            ui.hyperlink_to(env!("CARGO_PKG_LICENSE"), LICENSE);
-                        });
-                        let check = ui.horizontal_wrapped(|ui| {
-                            ui.label(catalog.text(156));
-                            ui.label(crate::app_version());
-                            if !crate::STABLE {
-                                ui.hyperlink_to(
-                                    catalog.text(246),
-                                    concat!(env!("CARGO_PKG_REPOSITORY"), "/releases"),
-                                );
-                                return false;
-                            }
-                            ui.add_enabled(!checking, egui::Button::new(catalog.text(157)))
-                                .clicked()
-                        });
+                        let (check, license_y) = project_info(ui, catalog, checking);
                         let table_top = ui.next_widget_position().y + 2.0 * line_height;
                         show_update_status(ui, catalog, checking, self.status.as_ref());
-                        (check.inner, license.response.rect.center().y, table_top)
+                        (check, license_y, table_top)
                     })
                     .inner;
                 let title_rect = egui::Rect::from_min_size(
@@ -240,24 +259,7 @@ impl About {
                     )
                     .clicked();
                 ui.add_space((table_top - ui.next_widget_position().y).max(0.0));
-                let height = context.content_rect().height();
-                let measured = if height >= 620.0 {
-                    show_components(ui, catalog, inset)
-                } else {
-                    egui::ScrollArea::vertical()
-                        .max_height((height - 270.0).max(100.0))
-                        .auto_shrink([false, true])
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                        )
-                        .show(ui, |ui| {
-                            ui.add_space(6.0);
-                            let measured = show_components(ui, catalog, inset);
-                            ui.add_space(6.0);
-                            measured
-                        })
-                        .inner
-                };
+                let measured = show_components(ui, catalog, inset);
                 ui.add_space(spacing.y);
                 if (layout.width - measured.width).abs() > 0.5
                     || (layout.upstream - measured.upstream).abs() > 0.5
@@ -278,6 +280,31 @@ impl About {
             self.logo_taps = LogoTaps::default();
         }
     }
+}
+
+fn project_info(ui: &mut Ui, catalog: &Catalog, checking: bool) -> (bool, f32) {
+    ui.horizontal(|ui| {
+        ui.label(catalog.text(154));
+        ui.hyperlink_to("GitHub", REPOSITORY);
+    });
+    let license = ui.horizontal(|ui| {
+        ui.label(catalog.text(155));
+        ui.hyperlink_to(env!("CARGO_PKG_LICENSE"), LICENSE);
+    });
+    let check = ui.horizontal_wrapped(|ui| {
+        ui.label(catalog.text(156));
+        ui.label(crate::app_version());
+        if !crate::STABLE {
+            ui.hyperlink_to(
+                catalog.text(246),
+                concat!(env!("CARGO_PKG_REPOSITORY"), "/releases"),
+            );
+            return false;
+        }
+        ui.add_enabled(!checking, egui::Button::new(catalog.text(157)))
+            .clicked()
+    });
+    (check.inner, license.response.rect.center().y)
 }
 
 fn show_update_status(
@@ -418,6 +445,36 @@ mod tests {
         let russian = Catalog::new("ru");
         assert_eq!(russian.translate("JPEG XL codec."), "Кодек JPEG XL.");
         assert!(rows.iter().any(|row| row.name == "SSIMULACRA2"));
+    }
+
+    #[test]
+    fn zoomed_about_and_settings_keep_their_frames_inside_the_window() {
+        let context = Context::default();
+        crate::theme::install_fonts(&context);
+        context.all_styles_mut(|style| style.animation_time = 0.0);
+        let screen =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, crate::window_size::MIN_SIZE / 1.5);
+        let catalog = Catalog::new("ru");
+        let mut window = WindowSize::new();
+        let mut about = About::default();
+        about.open();
+        for (settings, id) in [(false, "about_tenka"), (true, "tenka_window_settings")] {
+            about.window_settings_open = settings;
+            for _ in 0..4 {
+                crate::tests::render_ui(
+                    &context,
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| about.show(ui.ctx(), &catalog, &mut window),
+                );
+            }
+            let rect = egui::AreaState::load(&context, egui::Id::unique(id))
+                .unwrap()
+                .rect();
+            assert!(screen.contains_rect(rect), "{id}: {rect:?} in {screen:?}");
+        }
     }
 
     #[test]

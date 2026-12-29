@@ -82,6 +82,7 @@ The desktop interface displays the stable error ID. CLI JSON includes the same I
 | `E255` | The package is missing a required bundled font notice. | |
 | `E256` | The Gear Lever test requires an isolated GitHub-hosted runner. | |
 | `E257` | Stable release history could not be verified before an update test. | |
+| `E258` | The desktop file or folder chooser failed to open or return a selection. | |
 
 ## Deprecated
 

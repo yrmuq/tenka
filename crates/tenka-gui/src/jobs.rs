@@ -1,3 +1,6 @@
+mod picker;
+pub use picker::{Picker, pick_folder, pick_folder_paths, pick_images, picker_failure};
+
 use std::{
     fs::{self, File},
     io::BufReader,
@@ -307,51 +310,6 @@ pub fn probe_inputs(context: &Context) -> Sender<Vec<InputProbe>> {
         }
     });
     send
-}
-
-pub fn pick_images(
-    context: &Context,
-    filter_name: String,
-    extensions: &'static [&'static str],
-) -> Receiver<Vec<PathBuf>> {
-    spawn_dialog(context, move || {
-        rfd::FileDialog::new()
-            .add_filter(&filter_name, extensions)
-            .pick_files()
-            .unwrap_or_default()
-    })
-}
-
-pub fn pick_folder(context: &Context, directory: Option<PathBuf>) -> Receiver<Option<PathBuf>> {
-    spawn_dialog(context, move || {
-        let mut dialog = rfd::FileDialog::new();
-        if let Some(directory) = directory {
-            dialog = dialog.set_directory(directory);
-        }
-        dialog
-            .pick_folder()
-            .map(|path| fs::canonicalize(&path).unwrap_or(path))
-    })
-}
-
-pub fn pick_folder_paths(context: &Context) -> Receiver<Vec<PathBuf>> {
-    spawn_dialog(context, || {
-        rfd::FileDialog::new().pick_folder().into_iter().collect()
-    })
-}
-
-fn spawn_dialog<T: Send + 'static>(
-    context: &Context,
-    run: impl FnOnce() -> T + Send + 'static,
-) -> Receiver<T> {
-    let context = context.clone();
-    let (send, receive) = mpsc::channel();
-    std::thread::spawn(move || {
-        if send.send(run()).is_ok() {
-            context.request_repaint();
-        }
-    });
-    receive
 }
 
 pub fn reveal_file(context: &Context, path: PathBuf) -> Receiver<Result<(), Failure>> {

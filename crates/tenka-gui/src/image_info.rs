@@ -45,11 +45,16 @@ pub struct ImageInfo {
 }
 
 impl ImageInfo {
+    pub fn is_open(&self) -> bool {
+        self.path.is_some()
+    }
+
     pub fn open(&mut self, path: PathBuf, source: Source) {
         self.source = source;
         self.exif_expanded = false;
         self.dialog = Default::default();
         self.path = Some(path);
+        self.pending = None;
         self.details = None;
         self.preview = None;
         self.viewer_request = None;
@@ -113,7 +118,7 @@ impl ImageInfo {
         let closed = self
             .dialog
             .show(context, egui::Id::unique("image_details"), true, |ui| {
-                ui.set_width(490.0);
+                dialog::set_width(ui, 490.0);
                 // The initial loading indicator is much shorter than the eventual preview.
                 // Let the scroll area grow to fit the window once the file arrives.
                 ui.set_max_height(available_height - 20.0);
@@ -134,6 +139,7 @@ impl ImageInfo {
                                 details,
                                 self.preview.as_ref(),
                                 (available_height - 362.0).clamp(58.0, 225.0),
+                                self.viewer_request.is_some(),
                             );
                             if let Some(error) = &self.viewer_failure {
                                 show_error(ui, catalog, error);
@@ -157,12 +163,13 @@ impl ImageInfo {
                     });
                 None
             });
-        if open_viewer {
+        if open_viewer && self.viewer_request.is_none() {
             self.viewer_request = Some(jobs::open_image(context, path.to_owned()));
             self.viewer_failure = None;
         }
         if closed.is_some() {
             self.path = None;
+            self.pending = None;
             self.details = None;
             self.preview = None;
             self.viewer_request = None;
@@ -203,20 +210,36 @@ fn show_properties(
     details: &FileDetails,
     preview: Option<&TextureHandle>,
     preview_height: f32,
+    opening: bool,
 ) -> bool {
     let open_viewer = ui
         .vertical_centered(|ui| {
             if let Some(preview) = preview {
-                ui.add(
+                let response = ui.add(
                     egui::Image::new(preview)
                         .corner_radius(9)
                         .max_height(preview_height)
                         .max_width(410.0)
-                        .sense(egui::Sense::click()),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(catalog.text(199))
-                .double_clicked()
+                        .sense(if opening {
+                            egui::Sense::hover()
+                        } else {
+                            egui::Sense::click()
+                        }),
+                );
+                if opening {
+                    response.on_hover_cursor(egui::CursorIcon::Wait);
+                    ui.label(catalog.text(345));
+                    false
+                } else {
+                    theme::focus_ring(ui, &response, 9);
+                    let keyboard =
+                        response.clicked() && !response.clicked_by(egui::PointerButton::Primary);
+                    response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(catalog.text(199))
+                        .double_clicked()
+                        || keyboard
+                }
             } else {
                 ui.weak(catalog.text(193));
                 false
@@ -319,7 +342,11 @@ fn exif_section(
 }
 
 fn show_exif(ui: &mut Ui, catalog: &Catalog, image: Option<&ImageDetails>) {
-    if let Some(image) = image.filter(|image| !image.exif.is_empty()) {
+    let Some(image) = image else {
+        ui.weak(catalog.text(344));
+        return;
+    };
+    if !image.exif.is_empty() {
         ui.add_space(6.0);
         let p = Palette::new(ui);
         egui::Grid::new("image_exif")
@@ -366,6 +393,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn switching_files_releases_the_old_details_request() {
+        let mut card = ImageInfo::default();
+        let old = PathBuf::from("first.jpg");
+        card.open(old.clone(), Source::Original);
+        let (send, receive) = mpsc::channel();
+        card.pending = Some((old, receive));
+        card.open(PathBuf::from("second.webp"), Source::Result);
+        assert!(card.pending.is_none());
+        assert!(card.is_open());
+        assert!(
+            send.send(Err(Failure {
+                label: 196,
+                detail: String::new()
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn unreadable_metadata_is_not_reported_as_missing() {
+        let context = Context::default();
+        let catalog = Catalog::new("ru");
+        let output = crate::tests::render_ui(&context, Default::default(), |ui| {
+            show_exif(ui, &catalog, None);
+        });
+        assert!(crate::tests::text_position(&output, catalog.text(344)).is_some());
+        assert!(crate::tests::text_position(&output, catalog.text(194)).is_none());
+    }
+
+    #[test]
     fn opening_the_image_requires_a_double_click_on_the_preview() {
         let context = Context::default();
         let catalog = Catalog::new("en");
@@ -385,7 +442,7 @@ mod tests {
             ColorImage::filled([128, 128], egui::Color32::WHITE),
             TextureOptions::LINEAR,
         );
-        let render = |time, events| {
+        let render = |time, events, opening| {
             let mut open = false;
             let output = crate::tests::render_ui(
                 &context,
@@ -395,13 +452,20 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    open =
-                        show_properties(ui, &catalog, file.path(), &details, Some(&preview), 128.0);
+                    open = show_properties(
+                        ui,
+                        &catalog,
+                        file.path(),
+                        &details,
+                        Some(&preview),
+                        128.0,
+                        opening,
+                    );
                 },
             );
             (open, output)
         };
-        let (_, output) = render(0.0, Vec::new());
+        let (_, output) = render(0.0, Vec::new(), false);
         let preview_center = output
             .shapes
             .iter()
@@ -410,8 +474,12 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(!render(0.1, crate::tests::click(preview_center)).0);
-        assert!(render(0.2, crate::tests::click(preview_center)).0);
+        assert!(!render(0.1, crate::tests::click(preview_center), false).0);
+        assert!(render(0.2, crate::tests::click(preview_center), false).0);
+        assert!(!render(1.0, crate::tests::click(preview_center), true).0);
+        let (open, output) = render(1.1, crate::tests::click(preview_center), true);
+        assert!(!open);
+        assert!(crate::tests::text_position(&output, catalog.text(345)).is_some());
     }
 
     #[test]

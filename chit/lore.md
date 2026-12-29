@@ -8,6 +8,7 @@
 - Keep the literal lowercase suffix ` dev` even with uppercase titles. The two launchers must remain distinguishable.
 - Keep comparison captions aligned with resized columns. Vertical image proportions do not change caption heights, so file names remain legible.
 - Keep the selected output format throughout conversion so the results remain compatible with the intended viewer.
+- Keep earlier outputs available when converting again. The completion dialog reports the current batch, while the sidebar covers the queue.
 - Keep input dimensions in the desktop conversion window because users cannot opt out of hidden resizing.
 - Keep original files in the desktop app and delete them through the file conversion API only when explicitly requested and after saving the output and synchronizing its newly created directory entries so a crash cannot lose the only copy.
 - Reject incomplete and multi-picture JPEG inputs before conversion so automatic source deletion cannot discard unseen frames or conceal decoding damage.
@@ -22,6 +23,7 @@
 - Judge compression and resizing against the same original at a common scale so that the search accounts for detail lost during resizing.
 - Keep the comparison window's zoom and pan tied to the same relative image coordinates at every rendered resolution.
 - In Split mode, draw every image into one shared frame and clip each image to its assigned region.
+- Place split dividers inside the shared visible image bounds so narrow portraits remain visible even in wide windows.
 - Lock main window resizing by default. Allow explicit maximization and restore the saved dimensions and lock so the Secret menu still governs manual resizing.
 
 ## Compatibility Workarounds
