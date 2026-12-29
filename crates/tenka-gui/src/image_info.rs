@@ -9,9 +9,12 @@ use eframe::egui::{self, ColorImage, Context, TextureHandle, TextureOptions, Ui}
 use tenka_core::{ImageDetails, MAX_INPUT_BYTES};
 
 use crate::{
-    display_name, display_path, icons,
+    dialog, display_name, display_path,
+    icons::Glyph,
     jobs::{self, Failure},
     language::Catalog,
+    theme,
+    workspace::Palette,
 };
 
 struct FileDetails {
@@ -21,8 +24,17 @@ struct FileDetails {
 
 type DetailsResult = Result<FileDetails, Failure>;
 
+#[derive(Default, Clone, Copy)]
+pub(crate) enum Source {
+    #[default]
+    Original,
+    Result,
+}
+
 #[derive(Default)]
 pub struct ImageInfo {
+    dialog: dialog::Dialog<()>,
+    source: Source,
     path: Option<PathBuf>,
     pending: Option<(PathBuf, Receiver<DetailsResult>)>,
     details: Option<DetailsResult>,
@@ -32,7 +44,9 @@ pub struct ImageInfo {
 }
 
 impl ImageInfo {
-    pub fn open(&mut self, path: PathBuf) {
+    pub fn open(&mut self, path: PathBuf, source: Source) {
+        self.source = source;
+        self.dialog = Default::default();
         self.path = Some(path);
         self.details = None;
         self.preview = None;
@@ -93,61 +107,82 @@ impl ImageInfo {
         }
 
         let available_height = context.content_rect().height() - 40.0;
-        let dialog =
-            crate::theme::modal(context, egui::Id::unique("image_details")).show(context, |ui| {
-                ui.set_width(470.0);
-                let top = ui.next_widget_position().y;
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icons::close(ui, catalog.text(142)).clicked() {
-                            ui.close_kind(egui::UiKind::Modal);
+        let mut open_viewer = false;
+        let closed = self
+            .dialog
+            .show(context, egui::Id::unique("image_details"), true, |ui| {
+                ui.set_width(490.0);
+                // The initial loading indicator is much shorter than the eventual preview.
+                // Let the scroll area grow to fit the window once the file arrives.
+                ui.set_max_height(available_height - 20.0);
+                let title = match self.source {
+                    Source::Original => 273,
+                    Source::Result => 274,
+                };
+                dialog::header(ui, catalog, Glyph::Photo, title);
+                egui::ScrollArea::vertical()
+                    .id_salt(path)
+                    .max_height((available_height - 76.0).max(60.0))
+                    .show(ui, |ui| match &self.details {
+                        Some(Ok(details)) => {
+                            open_viewer = show_properties(
+                                ui,
+                                catalog,
+                                path,
+                                details,
+                                self.preview.as_ref(),
+                                (available_height - 362.0).clamp(58.0, 225.0),
+                            );
+                            if let Some(error) = &self.viewer_failure {
+                                show_error(ui, catalog, error);
+                            }
+                            ui.add_space(4.0);
+                            dialog::card(ui).show(ui, |ui| {
+                                let width = ui.available_width();
+                                let standard_width = ui.spacing().interact_size.x;
+                                ui.spacing_mut().interact_size.x = width;
+                                egui::CollapsingHeader::new(theme::text(
+                                    catalog.text(191),
+                                    14.0,
+                                    600.0,
+                                ))
+                                .id_salt(path)
+                                .icon(|ui, open, response| {
+                                    let rot = egui::emath::Rot2::from_angle(
+                                        (open - 1.0) * std::f32::consts::FRAC_PI_2,
+                                    );
+                                    let points = [
+                                        egui::vec2(-4.0, -2.0),
+                                        egui::vec2(0.0, 2.0),
+                                        egui::vec2(4.0, -2.0),
+                                    ];
+                                    let color = ui.style().interact(response).text_color();
+                                    ui.painter().line(
+                                        points.map(|v| response.rect.center() + rot * v).into(),
+                                        egui::Stroke::new(1.5, color),
+                                    );
+                                })
+                                .show_unindented(ui, |ui| {
+                                    ui.spacing_mut().interact_size.x = standard_width;
+                                    show_exif(ui, catalog, details.image.as_ref().ok());
+                                });
+                            });
+                        }
+                        Some(Err(error)) => show_error(ui, catalog, error),
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new().color(theme::CONVERT_ACCENT));
+                                ui.label(catalog.text(195));
+                            });
                         }
                     });
-                });
-                let mut open_viewer = false;
-                match &self.details {
-                    Some(Ok(details)) => {
-                        open_viewer = show_properties(
-                            ui,
-                            catalog,
-                            path,
-                            details,
-                            self.preview.as_ref(),
-                            (available_height - 344.0).clamp(50.0, 225.0),
-                        );
-                        if let Some(error) = &self.viewer_failure {
-                            show_error(ui, catalog, error);
-                        }
-                        ui.separator();
-                        let exif_height =
-                            (available_height - (ui.next_widget_position().y - top) - 30.0)
-                                .max(48.0);
-                        egui::CollapsingHeader::new(catalog.text(191))
-                            .id_salt(path)
-                            .show(ui, |ui| {
-                                egui::ScrollArea::vertical().max_height(exif_height).show(
-                                    ui,
-                                    |ui| {
-                                        show_exif(ui, catalog, details.image.as_ref().ok());
-                                    },
-                                );
-                            });
-                    }
-                    Some(Err(error)) => show_error(ui, catalog, error),
-                    None => {
-                        ui.horizontal(|ui| {
-                            ui.add(egui::Spinner::new().color(crate::theme::CONVERT_ACCENT));
-                            ui.label(catalog.text(195));
-                        });
-                    }
-                }
-                open_viewer
+                None
             });
-        if dialog.inner {
+        if open_viewer {
             self.viewer_request = Some(jobs::open_image(context, path.to_owned()));
             self.viewer_failure = None;
         }
-        if dialog.should_close() {
+        if closed.is_some() {
             self.path = None;
             self.details = None;
             self.preview = None;
@@ -209,7 +244,12 @@ fn show_properties(
             }
         })
         .inner;
-    ui.separator();
+    ui.vertical_centered(|ui| {
+        ui.add_space(3.0);
+        ui.add(egui::Label::new(theme::text(display_name(ui, path), 16.0, 600.0)).truncate())
+            .on_hover_text(display_path(ui, path));
+        ui.add_space(5.0);
+    });
 
     let extension = path.extension().map(|value| value.to_string_lossy());
     let image = details.image.as_ref().ok();
@@ -220,27 +260,23 @@ fn show_properties(
     let format = image.and_then(|image| image.format.as_deref());
     let created = details.metadata.created().ok().and_then(file_date);
     let modified = details.metadata.modified().ok().and_then(file_date);
-    egui::Grid::new("image_properties")
-        .num_columns(2)
-        .max_col_width(320.0)
-        .show(ui, |ui| {
-            ui.label(crate::theme::text(catalog.text(185), 13.0, 570.0));
-            ui.add(egui::Label::new(display_name(ui, path)).truncate())
-                .on_hover_text(display_path(ui, path));
-            ui.end_row();
-            for (label, value) in [
-                (186, Some(size)),
-                (187, dimensions),
-                (188, format.map(str::to_owned)),
-                (197, extension.as_ref().map(|value| format!(".{value}"))),
-                (189, created),
-                (190, modified),
-            ] {
-                ui.label(crate::theme::text(catalog.text(label), 13.0, 570.0));
-                ui.label(value.as_deref().unwrap_or("—"));
-                ui.end_row();
-            }
-        });
+    dialog::card(ui).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for (label, value) in [
+            (186, Some(size)),
+            (187, dimensions),
+            (188, format.map(str::to_owned)),
+            (197, extension.as_ref().map(|value| format!(".{value}"))),
+            (189, created),
+            (190, modified),
+        ] {
+            dialog::row(ui, catalog.text(label), |ui| {
+                let text = value.as_deref().unwrap_or("—");
+                ui.add(egui::Label::new(theme::text(text, 14.0, 540.0)).truncate())
+                    .on_hover_text(text);
+            });
+        }
+    });
     if let Some(extension) = extension.as_deref()
         && let Some(image) = image
         && !image.extensions.is_empty()
@@ -259,14 +295,17 @@ fn show_properties(
 
 fn show_exif(ui: &mut Ui, catalog: &Catalog, image: Option<&ImageDetails>) {
     if let Some(image) = image.filter(|image| !image.exif.is_empty()) {
+        ui.add_space(6.0);
+        let p = Palette::new(ui);
         egui::Grid::new("image_exif")
             .num_columns(2)
-            .max_col_width(285.0)
-            .striped(true)
+            .max_col_width((ui.available_width() - 16.0) * 0.5)
+            .spacing(egui::vec2(16.0, 8.0))
+            .striped(false)
             .show(ui, |ui| {
                 for (tag, value) in &image.exif {
-                    ui.label(tag);
-                    ui.label(value);
+                    ui.label(theme::text(tag, 13.0, 490.0).color(p.muted));
+                    ui.label(theme::text(value, 13.0, 540.0).color(p.ink));
                     ui.end_row();
                 }
             });
@@ -351,6 +390,50 @@ mod tests {
     }
 
     #[test]
+    fn result_properties_replace_the_loading_row_even_in_a_small_window() {
+        let context = Context::default();
+        theme::install_fonts(&context);
+        let catalog = Catalog::new("ru");
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_owned();
+        let (send, receive) = mpsc::channel();
+        let mut card = ImageInfo::default();
+        card.open(path.clone(), Source::Result);
+        card.pending = Some((path, receive));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, crate::window_size::MIN_SIZE);
+        let mut render = || {
+            crate::tests::render_ui(
+                &context,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| card.show(ui.ctx(), &catalog),
+            )
+        };
+        for _ in 0..24 {
+            render();
+        }
+        assert!(crate::tests::text_position(&render(), catalog.text(195)).is_some());
+        send.send(Ok(FileDetails {
+            metadata: file.as_file().metadata().unwrap(),
+            image: Ok(tenka_core::inspect_image(crate::APP_ICON).unwrap()),
+        }))
+        .unwrap();
+        for _ in 0..3 {
+            render();
+        }
+        let output = render();
+        for id in [274, 186, 189, 190, 191] {
+            let label = catalog.text(id);
+            let pos =
+                crate::tests::text_position(&output, label).unwrap_or_else(|| panic!("{label}"));
+            assert!(screen.contains(pos), "{label}");
+        }
+        assert!(crate::tests::text_position(&output, catalog.text(273)).is_none());
+    }
+
+    #[test]
     fn preview_and_last_file_date_are_visible_before_expanding_exif() {
         let context = Context::default();
         let catalog = Catalog::new("en");
@@ -375,18 +458,21 @@ mod tests {
             ..Default::default()
         };
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, crate::MAIN_WINDOW_SIZE);
-        let mut render = || {
+        let mut render = |events| {
             crate::tests::render_ui(
                 &context,
                 egui::RawInput {
                     screen_rect: Some(screen),
+                    events,
                     ..Default::default()
                 },
                 |ui| card.show(ui.ctx(), &catalog),
             )
         };
-        render();
-        let output = render();
+        for _ in 0..24 {
+            render(Vec::new());
+        }
+        let output = render(Vec::new());
         let visible = |label: &str| {
             output.shapes.iter().any(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.text() == label => {
@@ -401,10 +487,25 @@ mod tests {
             egui::Shape::Rect(rect) if rect.brush.is_some()
                 && rect.rect.height() >= 200.0 && screen.contains_rect(rect.rect)
         )));
+        assert!(visible("Original details"));
         assert!(visible("Created"));
         assert!(visible("Modified"));
         assert!(visible("EXIF data"));
         assert!(!visible("Image information"));
         assert!(!visible("Camera model"));
+        let exif = crate::tests::text_position(&output, "EXIF data").unwrap();
+        render(crate::tests::click(exif));
+        for _ in 0..15 {
+            render(Vec::new());
+        }
+        let expanded = render(Vec::new());
+        assert!(crate::tests::text_position(&expanded, "Example camera").is_some());
+        render(crate::tests::click(egui::pos2(5.0, 5.0)));
+        let closing = render(Vec::new());
+        assert!(crate::tests::text_position(&closing, "Original details").is_some());
+        for _ in 0..24 {
+            render(Vec::new());
+        }
+        assert!(card.path.is_none());
     }
 }

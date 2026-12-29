@@ -1,6 +1,6 @@
 use eframe::egui::{self, Context, ViewportCommand};
 
-use crate::{icons, language::Catalog};
+use crate::{dialog, icons::Glyph, language::Catalog, theme, workspace::Palette};
 
 const DEFAULT_WIDTH: u16 = 1080;
 const DEFAULT_HEIGHT: u16 = 720;
@@ -254,65 +254,99 @@ impl WindowSize {
         }
     }
 
-    pub fn show(&mut self, context: &Context, catalog: &Catalog) -> bool {
+    pub fn show(&mut self, ui: &mut egui::Ui, catalog: &Catalog) {
         let previous = self.settings;
-        let dialog = crate::theme::modal(context, egui::Id::unique("tenka_window_settings")).show(
-            context,
-            |ui| {
-                ui.set_width(310.0);
-                ui.spacing_mut().item_spacing.y = 8.0;
-                ui.horizontal(|ui| {
-                    ui.heading(catalog.text(178));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icons::close(ui, catalog.text(142)).clicked() {
-                            ui.close_kind(egui::UiKind::Modal);
-                        }
+        ui.set_width(398.0);
+        dialog::header(ui, catalog, Glyph::Sliders, 178);
+        dialog::card(ui).show(ui, |ui| {
+            toggle(ui, catalog.text(179), &mut self.settings.resizable);
+            ui.add_space(4.0);
+            ui.columns(2, |cols| {
+                for (col, (label, value, minimum)) in cols.iter_mut().zip([
+                    (180, &mut self.settings.width, MIN_WIDTH),
+                    (181, &mut self.settings.height, MIN_HEIGHT),
+                ]) {
+                    col.horizontal(|ui| {
+                        ui.set_min_height(32.0);
+                        ui.label(theme::text(catalog.text(label), 14.0, 490.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_sized(
+                                [77.0, 32.0],
+                                egui::DragValue::new(value)
+                                    .range(minimum..=MAX_DIMENSION)
+                                    .update_while_editing(false),
+                            );
+                        });
                     });
-                });
-                ui.checkbox(&mut self.settings.resizable, catalog.text(179));
-                egui::Grid::new("tenka_window_dimensions").show(ui, |ui| {
-                    ui.label(catalog.text(180));
-                    ui.add(
-                        egui::DragValue::new(&mut self.settings.width)
-                            .range(MIN_WIDTH..=MAX_DIMENSION)
-                            .update_while_editing(false),
-                    );
-                    ui.end_row();
-                    ui.label(catalog.text(181));
-                    ui.add(
-                        egui::DragValue::new(&mut self.settings.height)
-                            .range(MIN_HEIGHT..=MAX_DIMENSION)
-                            .update_while_editing(false),
-                    );
-                    ui.end_row();
-                });
-                ui.checkbox(&mut self.uppercase_title, catalog.text(201));
-                for (position, label) in [(ToolsPosition::Center, 203), (ToolsPosition::Left, 204)]
-                {
-                    let mut selected = self.tools_position == position;
-                    if ui.checkbox(&mut selected, catalog.text(label)).changed() {
-                        self.tools_position = if selected {
-                            position
-                        } else {
-                            ToolsPosition::Right
-                        };
-                    }
                 }
-                if ui.button(catalog.text(182)).clicked() {
-                    self.settings = Settings::default();
-                    self.uppercase_title = false;
-                    self.tools_position = ToolsPosition::Right;
+            });
+        });
+        ui.add_space(6.0);
+        dialog::card(ui).show(ui, |ui| {
+            toggle(ui, catalog.text(201), &mut self.uppercase_title);
+            for (position, label) in [(ToolsPosition::Center, 203), (ToolsPosition::Left, 204)] {
+                let mut selected = self.tools_position == position;
+                if toggle(ui, catalog.text(label), &mut selected) {
+                    self.tools_position = if selected {
+                        position
+                    } else {
+                        ToolsPosition::Right
+                    };
                 }
-            },
-        );
-        if previous != self.settings {
-            self.apply(context);
-            self.update(context);
+            }
+        });
+        ui.add_space(8.0);
+        if dialog::action(ui, catalog.text(182), Glyph::Reset).clicked() {
+            self.settings = Settings::default();
+            self.uppercase_title = false;
+            self.tools_position = ToolsPosition::Right;
         }
-        dialog.response.should_close()
-            || (dialog.is_top_modal
-                && !dialog.any_popup_open
-                && context
-                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+        if previous != self.settings {
+            self.apply(ui.ctx());
+            self.update(ui.ctx());
+        }
     }
+}
+
+fn toggle(ui: &mut egui::Ui, label: &str, value: &mut bool) -> bool {
+    use egui::{Rect, Role, Stroke, StrokeKind, WidgetInfo, vec2};
+    let p = Palette::new(ui);
+    let (rect, mut hit) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 35.0), egui::Sense::click());
+    if hit.clicked() {
+        *value = !*value;
+        hit.mark_changed();
+    }
+    hit.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), *value, label));
+    let t = ui.ctx().animate_bool_responsive(hit.id, *value);
+    let track = Rect::from_center_size(rect.right_center() - vec2(19.0, 0.0), vec2(38.0, 22.0));
+    let color = if hit.hovered() || hit.has_focus() {
+        p.ink
+    } else {
+        p.secondary
+    };
+    ui.painter().text(
+        rect.left_center(),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::new(14.0, theme::medium()),
+        color,
+    );
+    ui.painter()
+        .rect_filled(track, 11, p.subtle.lerp_to_gamma(theme::CONVERT_ACCENT, t));
+    if hit.has_focus() || hit.hovered() {
+        ui.painter().rect_stroke(
+            track.expand(1.0),
+            12,
+            Stroke::new(1.0, p.muted),
+            StrokeKind::Inside,
+        );
+    }
+    ui.painter().circle_filled(
+        track.center() + vec2(16.0 * t - 8.0, 0.0),
+        8.0,
+        p.muted.lerp_to_gamma(theme::ACCENT_TEXT, t),
+    );
+    hit.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .changed()
 }

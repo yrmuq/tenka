@@ -1,15 +1,16 @@
 use std::path::PathBuf;
 
 use eframe::egui::{
-    self, Align, Button, CursorIcon, Label, Layout, Rect, RichText, ScrollArea, Sense, Stroke, Ui,
-    UiBuilder, pos2, scroll_area::ScrollBarVisibility, vec2,
+    self, Align, Button, CursorIcon, Label, Layout, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder,
+    pos2, scroll_area::ScrollBarVisibility, vec2,
 };
 
 use crate::{
     Catalog, Conversion, QueueEntry, Status, Tenka, display_name, display_path,
     icons::{self, Glyph},
+    image_info::Source,
     jobs, theme,
-    workspace::{Palette, divider, label, line},
+    workspace::{Palette, divider, label, line, menu_item, popup},
 };
 
 struct Columns {
@@ -58,7 +59,7 @@ impl Columns {
 }
 
 enum RowAction {
-    Info(PathBuf),
+    Info(PathBuf, Source),
     Reveal(PathBuf),
     Compare([PathBuf; 2]),
     Remove(usize),
@@ -171,7 +172,7 @@ impl Tenka {
                         .on_hover_text(self.label(273))
                         .clicked()
                 {
-                    action = Some(RowAction::Info(path.clone()));
+                    action = Some(RowAction::Info(path.clone(), Source::Original));
                 }
                 name_rect.min.x = thumb.right() + if columns.compact { 8.0 } else { 14.0 };
                 let dimensions = self
@@ -219,7 +220,7 @@ impl Tenka {
                         .place(button(1.0), |ui: &mut Ui| icons::about(ui, self.label(273)))
                         .clicked()
                 {
-                    action = Some(RowAction::Info(path.to_owned()));
+                    action = Some(RowAction::Info(path.to_owned(), Source::Original));
                 }
                 let more = ui
                     .place(button(2.0), Button::new("").frame_when_inactive(false))
@@ -228,39 +229,43 @@ impl Tenka {
                     egui::WidgetInfo::labeled(egui::Role::Button, true, self.label(272))
                 });
                 icons::draw(ui, more.rect.center(), Glyph::More, p.muted);
-                egui::Popup::menu(&more).show(|ui| {
-                    ui.spacing_mut().item_spacing.y = 5.0;
-                    if is_file && ui.button(self.label(273)).clicked() {
-                        action = Some(RowAction::Info(path.to_owned()));
-                    }
-                    if ui.button(self.label(134)).clicked() {
-                        action = Some(RowAction::Reveal(path.to_owned()));
-                    }
-                    if let Some(result) = result {
+                popup(
+                    egui::Popup::menu(&more)
+                        .align(egui::RectAlign::BOTTOM_END)
+                        .gap(5.0)
+                        .accessible_name(self.label(272)),
+                    292.0,
+                    |ui| {
+                        if is_file && menu_item(ui, Glyph::Photo, self.label(273)).clicked() {
+                            action = Some(RowAction::Info(path.to_owned(), Source::Original));
+                        }
+                        if menu_item(ui, Glyph::Folder, self.label(134)).clicked() {
+                            action = Some(RowAction::Reveal(path.to_owned()));
+                        }
+                        if let Some(result) = result {
+                            ui.separator();
+                            if menu_item(ui, Glyph::Info, self.label(274)).clicked() {
+                                action = Some(RowAction::Info(result.path.clone(), Source::Result));
+                            }
+                            if menu_item(ui, Glyph::FolderOpen, self.label(70)).clicked() {
+                                action = Some(RowAction::Reveal(result.path.clone()));
+                            }
+                        }
                         ui.separator();
-                        if ui.button(self.label(274)).clicked() {
-                            action = Some(RowAction::Info(result.path.clone()));
+                        if ui
+                            .add_enabled_ui(!busy, |ui| {
+                                menu_item(ui, Glyph::Trash, self.label(121))
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            action = Some(RowAction::Remove(index));
                         }
-                        if ui.button(self.label(70)).clicked() {
-                            action = Some(RowAction::Reveal(result.path.clone()));
+                        if action.is_some() {
+                            ui.close();
                         }
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(
-                            !busy,
-                            Button::new(
-                                RichText::new(self.label(121)).color(ui.visuals().error_fg_color),
-                            ),
-                        )
-                        .clicked()
-                    {
-                        action = Some(RowAction::Remove(index));
-                    }
-                    if action.is_some() {
-                        ui.close();
-                    }
-                });
+                    },
+                );
                 if index + 1 < self.queue.len() {
                     ui.painter()
                         .hline(row.x_range(), row.bottom(), Stroke::new(1.0, p.line));
@@ -286,7 +291,7 @@ impl Tenka {
                 ui.ctx().request_repaint();
             }
             Some(RowAction::Compare(paths)) => self.open_comparison(&paths),
-            Some(RowAction::Info(path)) => self.image_info.open(path),
+            Some(RowAction::Info(path, source)) => self.image_info.open(path, source),
             Some(RowAction::Reveal(path)) => {
                 self.folder_failure = None;
                 self.folder_requests.push(jobs::reveal_file(ui.ctx(), path));
@@ -397,10 +402,10 @@ fn output_cell(ui: &mut Ui, area: Rect, status: &Status, catalog: &Catalog) -> O
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(display_path(ui, &result.path));
         if response.clicked() {
-            action = Some(RowAction::Info(result.path.clone()));
+            action = Some(RowAction::Info(result.path.clone(), Source::Result));
         }
-        response.context_menu(|ui| {
-            if ui.button(catalog.text(70)).clicked() {
+        popup(egui::Popup::context_menu(&response), 264.0, |ui| {
+            if menu_item(ui, Glyph::FolderOpen, catalog.text(70)).clicked() {
                 action = Some(RowAction::Reveal(result.path.clone()));
                 ui.close();
             }

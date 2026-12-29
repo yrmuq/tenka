@@ -218,15 +218,50 @@ pub(super) fn action(ui: &mut Ui, area: Rect, kind: Action, name: &str, enabled:
     })
 }
 
-fn add_menu_item(ui: &mut Ui, icon: Glyph, name: &str) -> Response {
+pub(super) fn popup<T>(
+    popup: egui::Popup<'_>,
+    width: f32,
+    contents: impl FnOnce(&mut Ui) -> T,
+) -> Option<T> {
+    let frame = egui::Frame::popup(&popup.ctx().global_style())
+        .inner_margin(6)
+        .corner_radius(13);
+    popup
+        .frame(frame)
+        .show(|ui| {
+            // The popup sizes itself again on every open. Restart the short glide there.
+            let id = ui.scope_id().with("reveal");
+            if ui.is_sizing_pass() {
+                ui.ctx().animate_value_with_time(id, 0.0, 0.0);
+            }
+            let t = ui
+                .ctx()
+                .animate_value_with_time(id, 1.0, ui.style().animation_time.min(0.12));
+            let offset = vec2(0.0, -5.0 * (1.0 - t).powi(3));
+            ui.ctx().set_transform_layer(
+                ui.layer_id(),
+                egui::emath::TSTransform::from_translation(offset),
+            );
+            ui.set_width(width);
+            ui.spacing_mut().button_padding = vec2(12.0, 0.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            contents(ui)
+        })
+        .map(|response| response.inner)
+}
+
+pub(super) fn menu_item(ui: &mut Ui, icon: Glyph, name: &str) -> Response {
     let p = Palette::new(ui);
+    let danger = matches!(icon, Glyph::Trash);
+    let red = ui.visuals().error_fg_color;
     let slot = IdSalt::new("icon");
-    let mut atoms = Atoms::new(theme::text(name, 14.0, 520.0).color(p.ink));
+    let mut atoms =
+        Atoms::new(theme::text(name, 14.0, 520.0).color(if danger { red } else { p.ink }));
     atoms.push_left(Atom::custom(slot, vec2(18.0, 18.0)));
     let background = ui.painter().add(egui::Shape::Noop);
     let row = Button::new(atoms)
         .gap(11.0)
-        .min_size(vec2(194.0, 40.0))
+        .min_size(vec2(ui.available_width(), 40.0))
         .fill(Color32::TRANSPARENT)
         .atom_ui(ui);
     let active = row.response.hovered() || row.response.has_focus();
@@ -235,10 +270,23 @@ fn add_menu_item(ui: &mut Ui, icon: Glyph, name: &str) -> Response {
         .animate_bool_responsive(row.response.id.with("hover"), active);
     ui.painter().set(
         background,
-        egui::Shape::rect_filled(row.response.rect, 8, p.subtle.gamma_multiply(hover)),
+        egui::Shape::rect_filled(
+            row.response.rect,
+            8,
+            if danger {
+                red.gamma_multiply(hover * 0.12)
+            } else {
+                p.subtle.gamma_multiply(hover)
+            },
+        ),
     );
     if let Some(rect) = row.rect(slot) {
-        icons::draw(ui, rect.center(), icon, theme::CONVERT_ACCENT);
+        icons::draw(
+            ui,
+            rect.center(),
+            icon,
+            if danger { red } else { theme::CONVERT_ACCENT },
+        );
     }
     row.response.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -539,29 +587,26 @@ impl Tenka {
     }
 
     fn show_add_menu(&mut self, button: &Response) {
-        let frame = egui::Frame::popup(&button.ctx.global_style())
-            .inner_margin(6)
-            .corner_radius(13);
-        egui::Popup::menu(button)
-            .align(egui::RectAlign::BOTTOM_END)
-            .accessible_name(self.label(150))
-            .gap(7.0)
-            .frame(frame)
-            .show(|ui| {
+        popup(
+            egui::Popup::menu(button)
+                .align(egui::RectAlign::BOTTOM_END)
+                .accessible_name(self.label(150))
+                .gap(7.0),
+            194.0,
+            |ui| {
                 if !button.enabled() {
                     ui.close();
                     return;
                 }
-                ui.spacing_mut().button_padding = vec2(12.0, 0.0);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                if add_menu_item(ui, Glyph::Photo, self.label(151)).clicked() {
+                if menu_item(ui, Glyph::Photo, self.label(151)).clicked() {
                     self.pick_images(ui.ctx());
                     ui.close();
-                } else if add_menu_item(ui, Glyph::Folder, self.label(144)).clicked() {
+                } else if menu_item(ui, Glyph::Folder, self.label(144)).clicked() {
                     self.add_dialog = Some(crate::jobs::pick_folder_paths(ui.ctx()));
                     ui.close();
                 }
-            });
+            },
+        );
     }
 
     fn pick_images(&mut self, context: &egui::Context) {

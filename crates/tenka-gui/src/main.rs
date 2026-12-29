@@ -3,6 +3,7 @@ mod chrome;
 mod cli;
 mod comparison;
 mod comparison_layout;
+mod dialog;
 mod estimate;
 mod file_drop;
 mod icons;
@@ -36,7 +37,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{self, Button, Context, Rect, RichText, ScrollArea, ThemePreference, Ui};
+use eframe::egui::{self, Context, Rect, RichText, ScrollArea, ThemePreference, Ui};
 use estimate::{Estimate, InputSize};
 use file_drop::take_dropped_paths;
 use jobs::{Conversion, Event, Failure, InputFile, InputProbe, ScanRequest, ScannedInputs};
@@ -248,6 +249,7 @@ struct Tenka {
     worker: Option<Batch>,
     batch_summary: Summary,
     completed_summary: Option<Summary>,
+    completion_dialog: dialog::Dialog<summary::Action>,
     open_batch_errors: bool,
     comparison_windows: Vec<Child>,
     comparison_failure: Option<Failure>,
@@ -336,6 +338,7 @@ impl Tenka {
             worker: None,
             batch_summary: Summary::default(),
             completed_summary: None,
+            completion_dialog: Default::default(),
             open_batch_errors: false,
             comparison_windows: Vec::new(),
             comparison_failure: None,
@@ -426,14 +429,16 @@ impl Tenka {
         if open {
             egui::Popup::open_id(ui.ctx(), id);
         }
-        let jump = egui::Popup::from_toggle_button_response(&button)
-            .id(id)
-            .align(egui::RectAlign::TOP_END)
-            .gap(6.0)
-            .frame(egui::Frame::popup(ui.style()).fill(ui.visuals().panel_fill))
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| self.error_panel(ui, &errors.collect::<Vec<_>>()))
-            .and_then(|response| response.inner);
+        let jump = workspace::popup(
+            egui::Popup::from_toggle_button_response(&button)
+                .id(id)
+                .align(egui::RectAlign::TOP_END)
+                .gap(6.0)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+            440.0,
+            |ui| self.error_panel(ui, &errors.collect::<Vec<_>>()),
+        )
+        .flatten();
         if let Some(index) = jump {
             self.queue_jump = Some(index);
             ui.ctx().request_repaint();
@@ -441,14 +446,24 @@ impl Tenka {
     }
 
     fn error_panel(&self, ui: &mut Ui, errors: &[(usize, &Path, &Failure)]) -> Option<usize> {
-        const WIDTH: f32 = 520.0;
-        const FILE_WIDTH: f32 = 170.0;
-        const ROW_HEIGHT: f32 = 28.0;
-        ui.set_width(WIDTH);
+        const ROW_HEIGHT: f32 = 54.0;
+        let p = workspace::Palette::new(ui);
+        let red = ui.visuals().error_fg_color;
         ui.horizontal(|ui| {
-            ui.label(theme::text(self.label(124), 15.0, 600.0));
+            ui.add_space(6.0);
+            let (_, mark) = ui.allocate_space(egui::vec2(20.0, 36.0));
+            icons::draw(ui, mark.center(), icons::Glyph::Alert, red);
+            ui.label(theme::text(self.label(124), 16.0, 620.0).color(p.ink));
+            let count = errors.len().to_string();
+            let width = count.len() as f32 * 9.0 + 15.0;
+            let (badge, _) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
+            ui.painter().rect_filled(badge, 7, red.gamma_multiply(0.13));
+            ui.place(
+                badge,
+                egui::Label::new(theme::text(count, 14.0, 600.0).color(red)),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icons::share(ui, self.label(125)).clicked() {
+                if icons::copy(ui, self.label(125)).clicked() {
                     let text = errors
                         .iter()
                         .map(|(_, path, error)| {
@@ -461,7 +476,7 @@ impl Tenka {
             });
         });
         ui.separator();
-        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.spacing_mut().item_spacing.y = 2.0;
         ui.style_mut().interaction.selectable_labels = false;
         ScrollArea::vertical()
             .max_height(224.0)
@@ -481,22 +496,36 @@ impl Tenka {
                             format!("{} · {}", file_name(path), error.summary(&self.catalog)),
                         )
                     });
-                    if response.hovered() || response.has_focus() {
-                        ui.painter()
-                            .rect_filled(row, 0, ui.visuals().widgets.hovered.weak_bg_fill);
-                    }
+                    let hover = ui.ctx().animate_bool_responsive(
+                        response.id.with("hover"),
+                        response.hovered() || response.has_focus(),
+                    );
+                    ui.painter()
+                        .rect_filled(row, 8, p.panel.lerp_to_gamma(p.subtle, hover));
                     if response.clicked() {
                         selected = Some(index);
                         ui.close();
                     }
-                    let split = row.left() + FILE_WIDTH;
-                    let file = Rect::from_x_y_ranges(row.left()..=split, row.y_range());
-                    let reason = Rect::from_x_y_ranges(split..=row.right(), row.y_range());
+                    let file = workspace::line(row, row.top() + 4.0, 23.0);
+                    let reason = workspace::line(row, row.center().y, 22.0);
                     queue_cell(ui, file, |ui| {
-                        ui.add(egui::Label::new(display_name(ui, path)).truncate())
-                            .on_hover_text(display_path(ui, path));
+                        ui.add(
+                            egui::Label::new(
+                                theme::text(display_name(ui, path), 14.0, 590.0).color(p.ink),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(display_path(ui, path));
                     });
-                    queue_cell(ui, reason, |ui| self.show_error(ui, error));
+                    queue_cell(ui, reason, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                theme::text(error.summary(&self.catalog), 13.0, 470.0).color(red),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(error.description(&self.catalog));
+                    });
                 }
                 selected
             })
@@ -507,170 +536,23 @@ impl Tenka {
         let Some(summary) = &self.completed_summary else {
             return;
         };
-        let id = egui::Id::unique("conversion_summary");
-        let section_gap = 12.0;
-        let response = crate::theme::modal(context, id).show(context, |ui| {
-            ui.set_width(360.0);
-            let header_x = ui.available_rect_before_wrap().x_range();
-            let header = ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::close(ui, self.label(142)).clicked() {
-                        ui.close_kind(egui::UiKind::Modal);
-                    }
-                });
-            });
-            let title = egui::Label::new(RichText::new(self.label(135)).heading());
-            let title_area =
-                Rect::from_x_y_ranges(header_x.expand(-28.0), header.response.rect.y_range());
-            ui.place(title_area, title);
-            ui.add_space(section_gap);
-            self.show_completion_totals(ui, summary, id.with("table_width"));
-            // The totals count attempts. The error panel lists unresolved queue entries.
-            let open_errors = self.errors > 0
-                && ui
-                    .vertical_centered(|ui| {
-                        ui.add_space(section_gap);
-                        ui.button(
-                            theme::text(
-                                format!("{} · {}", self.label(124), self.errors),
-                                14.0,
-                                530.0,
-                            )
-                            .color(ui.visuals().error_fg_color),
-                        )
-                    })
-                    .inner
-                    .clicked();
-            let open_folder = summary.folder().is_some_and(|_| {
-                ui.add_space(section_gap);
-                ui.vertical_centered(|ui| {
-                    ui.add(
-                        Button::new(
-                            theme::text(self.label(143), 14.0, 600.0).color(theme::ACCENT_TEXT),
-                        )
-                        .fill(theme::CONVERT_ACCENT)
-                        .corner_radius(9)
-                        .min_size(egui::vec2(96.0, 36.0)),
-                    )
-                })
-                .inner
-                .clicked()
-            });
-            (open_errors, open_folder)
-        });
-        let (open_errors, open_folder) = response.inner;
-        if open_folder && let Some(folder) = summary.folder() {
+        let Some(action) = self.completion_dialog.show(
+            context,
+            egui::Id::unique("conversion_summary"),
+            true,
+            |ui| summary.show(ui, &self.catalog, self.errors),
+        ) else {
+            return;
+        };
+        if matches!(action, summary::Action::Folder)
+            && let Some(folder) = summary.folder()
+        {
             self.folder_failure = None;
             self.folder_requests
                 .push(jobs::open_folder(context, folder.to_owned()));
         }
-        if open_errors || open_folder || response.should_close() {
-            self.completed_summary = None;
-            self.open_batch_errors = open_errors;
-            context.request_repaint();
-        }
-    }
-
-    fn show_completion_totals(&self, ui: &mut Ui, summary: &Summary, width_id: egui::Id) {
-        const SPACING: egui::Vec2 = egui::vec2(28.0, 12.0);
-        let p = workspace::Palette::new(ui);
-        let width = ui.data(|data| data.get_temp::<f32>(width_id).unwrap_or_default());
-        let inset = if width > 0.0 {
-            ((ui.available_width() - width) * 0.5).max(SPACING.x * 0.5)
-        } else {
-            SPACING.x * 0.5
-        };
-        let mut area = ui.available_rect_before_wrap();
-        area.min.x += inset;
-        let mut row_dividers = Vec::with_capacity(4);
-        let grid = ui
-            .scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
-                egui::Grid::new("summary_totals")
-                    .num_columns(2)
-                    .spacing(SPACING)
-                    .show(ui, |ui| {
-                        let top = ui.cursor().top();
-                        ui.label(self.label(136));
-                        let files = ui.horizontal(|ui| {
-                            ui.label(summary.attempted().to_string());
-                            icons::right_arrow(ui);
-                            ui.label(
-                                theme::text(summary.converted.to_string(), 14.0, 600.0)
-                                    .color(p.ink),
-                            );
-                        });
-                        ui.end_row();
-                        row_dividers.push(ui.cursor().top());
-                        ui.label(self.label(137));
-                        ui.horizontal(|ui| {
-                            ui.label(self.catalog.file_size(summary.source_bytes));
-                            icons::right_arrow(ui);
-                            ui.label(
-                                theme::text(
-                                    self.catalog.file_size(summary.output_bytes),
-                                    14.0,
-                                    600.0,
-                                )
-                                .color(p.ink),
-                            );
-                        });
-                        ui.end_row();
-                        row_dividers.push(ui.cursor().top());
-                        if summary.source_bytes > 0 {
-                            let savings = summary.source_bytes.abs_diff(summary.output_bytes);
-                            let percent =
-                                (savings as f64 / summary.source_bytes as f64 * 100.0).round();
-                            let label = if summary.output_bytes > summary.source_bytes {
-                                139
-                            } else {
-                                138
-                            };
-                            ui.label(self.label(label));
-                            ui.label(
-                                theme::text(
-                                    format!("{} ({percent:.0}%)", self.catalog.file_size(savings)),
-                                    14.0,
-                                    600.0,
-                                )
-                                .color(if label == 138 {
-                                    p.success
-                                } else {
-                                    ui.visuals().warn_fg_color
-                                }),
-                            );
-                            ui.end_row();
-                            row_dividers.push(ui.cursor().top());
-                        }
-                        ui.label(self.label(140));
-                        ui.label(self.catalog.elapsed(summary.elapsed.as_secs()));
-                        ui.end_row();
-                        if summary.skipped > 0 {
-                            row_dividers.push(ui.cursor().top());
-                            ui.label(self.label(141));
-                            ui.label(summary.skipped.to_string());
-                            ui.end_row();
-                        }
-                        let bottom = ui.cursor().top();
-                        (files.response.rect.left(), top..=bottom)
-                    })
-            })
-            .inner;
-        let body = grid.response.rect;
-        if (width - body.width()).abs() > 0.5 {
-            ui.data_mut(|data| data.insert_temp(width_id, body.width()));
-            ui.request_discard("measure completion table width");
-        }
-
-        let (values_x, rows) = grid.inner;
-        let border = Rect::from_x_y_ranges(body.x_range().expand(SPACING.x * 0.5), rows);
-        let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
-        ui.painter()
-            .rect_stroke(border, 10, stroke, egui::StrokeKind::Inside);
-        ui.painter()
-            .vline(values_x - SPACING.x * 0.5, border.y_range(), stroke);
-        for row in row_dividers {
-            ui.painter().hline(border.x_range(), row, stroke);
-        }
+        self.open_batch_errors = matches!(action, summary::Action::Errors);
+        self.completed_summary = None;
     }
 
     fn output_dialog_directory(&self) -> Option<&Path> {
@@ -1196,7 +1078,7 @@ mod tests {
         output
     }
 
-    fn text_position(output: &FullOutput, label: &str) -> Option<Pos2> {
+    pub(super) fn text_position(output: &FullOutput, label: &str) -> Option<Pos2> {
         output.shapes.iter().find_map(|shape| {
             let Shape::Text(text) = &shape.shape else {
                 return None;
@@ -1402,7 +1284,9 @@ mod tests {
             assert!(text_position(&render(Vec::new()), "Secret menu").is_none());
         }
         render(click(logo));
-        render(Vec::new());
+        for _ in 0..40 {
+            render(Vec::new());
+        }
         let settings = render(Vec::new());
         for label in [
             "Secret menu",
@@ -1488,6 +1372,9 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         }]);
+        for _ in 0..40 {
+            render(Vec::new());
+        }
         let about = render(Vec::new());
         assert!(text_position(&about, "Repository").is_some());
         assert!(text_position(&about, app_title(true)).is_some());
@@ -1824,7 +1711,9 @@ mod tests {
                 },
             )
         };
-        render(Vec::new());
+        for _ in 0..24 {
+            render(Vec::new());
+        }
         let modal = render(Vec::new());
         for label in [
             "Done",
@@ -1845,47 +1734,42 @@ mod tests {
         let center = MAIN_WINDOW_SIZE.x * 0.5;
         let folder = text_position(&modal, "Folder").unwrap();
         let heading = text_position(&modal, "Done").unwrap();
-        assert!((folder.x - center).abs() < 2.0);
-        assert!((heading.x - center).abs() < 2.0);
-        let stats = text_position(&modal, "Sizes").unwrap();
-        let table = modal
+        let savings = text_position(&modal, "1.0 KiB (50%)").unwrap();
+        let files = text_position(&modal, "Files").unwrap();
+        // The queue behind the dialog shows the same sizes.
+        let sizes = text_position(&modal, "Sizes").unwrap();
+        let value_x = |label: &str| {
+            modal
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let Shape::Text(t) = &shape.shape else {
+                        return None;
+                    };
+                    let center = t.pos + t.galley.rect.center().to_vec2();
+                    (t.galley.text() == label && (center.y - sizes.y).abs() < 2.0)
+                        .then_some(center.x)
+                })
+                .unwrap()
+        };
+        let before = value_x("2.0 KiB");
+        let after = value_x("1.0 KiB");
+        assert!(heading.x < center && heading.y < savings.y && savings.y < files.y);
+        assert!(sizes.x < before && before < after);
+        let button = modal
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
                 Shape::Rect(rect)
-                    if rect.fill == egui::Color32::TRANSPARENT
-                        && !rect.stroke.is_empty()
-                        && rect.rect.contains(stats) =>
+                    if rect.fill == theme::CONVERT_ACCENT && rect.rect.contains(folder) =>
                 {
                     Some(rect.rect)
                 }
                 _ => None,
             })
             .unwrap();
-        assert!((table.center().x - center).abs() < 2.0, "{table:?}");
-        let first = text_position(&modal, "Files").unwrap();
-        let first_row_height = stats.y - first.y;
-        assert!((first.y - table.top() - first_row_height * 0.5).abs() < 2.0);
-        assert!(modal.shapes.iter().any(|shape| {
-            matches!(shape.shape, Shape::LineSegment { points: [a, b], .. }
-                if a.x == b.x && (a.y - table.top()).abs() < 1.0
-                    && (b.y - table.bottom()).abs() < 1.0)
-        }));
-        let button = modal
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                Shape::Rect(rect) if rect.rect.width() < 100.0 && rect.rect.contains(folder) => {
-                    Some(rect.rect)
-                }
-                _ => None,
-            })
-            .unwrap();
-        assert!(!modal.shapes.iter().any(|shape| {
-            matches!(shape.shape, Shape::LineSegment { points: [a, b], .. }
-                if a.y == b.y && a.y > table.bottom()
-                    && a.y < button.top() && b.x - a.x > 300.0 && a.x >= table.left() - 15.0 && b.x <= table.right() + 15.0)
-        }));
+        assert!(button.width() >= 390.0 && (button.center().x - center).abs() < 2.0);
+        let table = Rect::from_x_y_ranges(button.x_range(), savings.y..=button.top());
         let arrow_shafts = modal
             .shapes
             .iter()
@@ -1898,7 +1782,10 @@ mod tests {
         render(click(
             text_position(&modal, "Conversion errors · 1").unwrap(),
         ));
-        render(Vec::new());
+        assert!(text_position(&render(Vec::new()), "Done").is_some());
+        for _ in 0..24 {
+            render(Vec::new());
+        }
         let popup = render(Vec::new());
         assert!(text_position(&popup, "Done").is_none());
         assert!(text_position(&popup, "[E51] Image exceeds input limits").is_some());
@@ -1922,7 +1809,9 @@ mod tests {
             )
         };
 
-        render(Vec::new());
+        for _ in 0..24 {
+            render(Vec::new());
+        }
         let modal = render(Vec::new());
         let heading = text_position(&modal, "Done").unwrap();
         let cross = modal
@@ -1941,6 +1830,10 @@ mod tests {
         assert!((cross.y - heading.y).abs() < 3.0);
         assert!(text_position(&modal, "Folder").is_none());
         render(click(cross));
+        assert!(text_position(&render(Vec::new()), "Done").is_some());
+        for _ in 0..24 {
+            render(Vec::new());
+        }
         assert!(app.completed_summary.is_none());
     }
 

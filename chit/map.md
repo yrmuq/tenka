@@ -8,20 +8,21 @@
 - `crates/tenka-core/src/runner.rs` checks cancellation between libjxl parallel batches.
 - `crates/tenka-core/src/jxl_header.rs` validates JPEG XL dimensions, bit depth, and animation before decoding files for comparison.
 - `crates/tenka-gui/src/main.rs` selects the channel identity, restores conversion and layout preferences, and coordinates the conversion queue and background jobs.
-- `crates/tenka-gui/src/workspace.rs` lays out the main window, conversion controls and queue totals, and shares the drop zone and buttons with comparison.
+- `crates/tenka-gui/src/workspace.rs` lays out the main window, conversion controls and queue totals, shares the drop zone and buttons with comparison, and styles the animated popups for Add, queue actions and conversion errors.
 - `crates/tenka-gui/src/chrome.rs` draws the shared title bar, handles window controls and starts native move and resize gestures.
 - `crates/tenka-gui/src/window_shape.rs` clips rounded windows on X11 desktops without compositing.
 - `crates/tenka-gui/src/segments.rs` renders and animates the format, conversion mode and comparison selectors.
 - `crates/tenka-gui/src/queue.rs` draws the visible file rows, sizes, statuses and actions and manages the queue column divider.
 - `crates/tenka-gui/src/thumbnails.rs` loads previews for visible rows on a background thread and bounds the texture cache.
 - `crates/tenka-gui/src/cli.rs` runs headless file and folder conversions and writes JSON progress and reports.
-- `crates/tenka-gui/src/about.rs` animates and renders About, reads attribution rows from the README, and opens the hidden window settings from the logo.
+- `crates/tenka-gui/src/dialog.rs` animates opening and closing, keeps input inside the dialog through dismissal, and provides shared headers, cards and actions.
+- `crates/tenka-gui/src/about.rs` renders About, reads attribution rows from the README, and opens the hidden window settings from the logo.
 - `crates/tenka-gui/src/window_size.rs` renders the Secret menu and manages and persists its window size, title, and toolbar layout settings.
-- `crates/tenka-gui/src/image_info.rs` loads image and filesystem metadata, shows the details dialog, and opens the previewed file in its default viewer.
+- `crates/tenka-gui/src/image_info.rs` loads image and filesystem metadata, shows original and result details with expandable EXIF, and opens the previewed file in its default viewer.
 - `crates/tenka-gui/src/updates.rs` checks GitHub for a newer stable release when requested from About in stable builds. Development builds open GitHub Releases from About.
 - `crates/tenka-gui/src/jobs.rs` bridges the desktop interface to the library, scans imported folders, probes queued file sizes and dimensions, and handles file saving and desktop opening requests. Its codec error mapping is shared with `cli.rs` and both use the IDs in `docs/errors.md`.
 - `crates/tenka-gui/src/estimate.rs` estimates remaining batch time from input byte sizes, pixel counts, and recent conversion timings.
-- `crates/tenka-gui/src/summary.rs` accumulates conversion counts, saved output sizes, and active time across pause and resume.
+- `crates/tenka-gui/src/summary.rs` accumulates conversion counts, saved output sizes, and active time across pause and resume, and displays the completion dialog.
 - `crates/tenka-gui/src/comparison_layout.rs` stores divider positions per image count and bounds dragging for the comparison grid. Each channel merges updated grids under a lock in its separate comparison storage and imports existing layouts from eframe.
 - `crates/tenka-gui/src/comparison.rs` runs the split and side-by-side comparison views, aligns captions and synchronizes zoom and pan between full-resolution images.
 - `crates/tenka-gui/src/language.rs` loads the English and Russian catalogs from `languages/`.

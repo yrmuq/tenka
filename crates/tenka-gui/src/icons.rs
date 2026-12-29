@@ -20,6 +20,9 @@ pub(crate) enum Glyph {
     Compare,
     Photo,
     More,
+    Alert,
+    Reset,
+    Info,
 }
 
 pub(crate) fn draw(ui: &Ui, center: Pos2, glyph: Glyph, color: Color32) {
@@ -91,6 +94,32 @@ pub(crate) fn draw(ui: &Ui, center: Pos2, glyph: Glyph, color: Color32) {
                 painter.circle_filled(at((3, -3)), 1.4, color);
                 line(&[(-6, 3), (-2, -1), (2, 3), (4, 1), (6, 3)]);
             }
+        }
+        Glyph::Alert | Glyph::Info => {
+            painter.circle_stroke(center, 7.0, stroke);
+            let dir = if matches!(glyph, Glyph::Info) {
+                -1.0
+            } else {
+                1.0
+            };
+            painter.line_segment(
+                [
+                    center + vec2(0.0, -3.5 * dir),
+                    center + vec2(0.0, 0.8 * dir),
+                ],
+                stroke,
+            );
+            painter.circle_filled(center + vec2(0.0, 3.5 * dir), 1.0, color);
+        }
+        Glyph::Reset => {
+            let path = (0..=22)
+                .map(|i| {
+                    let a = 2.45 + i as f32 * 0.235;
+                    center + vec2(a.cos(), a.sin()) * 6.4
+                })
+                .collect::<Vec<_>>();
+            painter.line(path, stroke);
+            line(&[(-6, 0), (-5, 5), (0, 4)]);
         }
         Glyph::More => {
             for x in [-6, 0, 6] {
@@ -211,9 +240,9 @@ pub(crate) fn theme(ui: &mut Ui, preference: ThemePreference, label: &str) -> Re
         ThemePreference::Dark => {
             let at = |(x, y)| center + vec2(x, y);
             for arc in [
-                [(-1., -7.), (-9., -6.), (-9., 7.), (0., 7.)],
-                [(0., 7.), (4., 7.), (7., 4.), (7., 1.)],
-                [(7., 1.), (1., 3.), (-3., -2.), (-1., -7.)],
+                [(-1.0, -7.0), (-9.0, -6.0), (-9.0, 7.0), (0.0, 7.0)],
+                [(0.0, 7.0), (4.0, 7.0), (7.0, 4.0), (7.0, 1.0)],
+                [(7.0, 1.0), (1.0, 3.0), (-3.0, -2.0), (-1.0, -7.0)],
             ] {
                 painter.add(CubicBezierShape::from_points_stroke(
                     arc.map(at),
@@ -267,20 +296,24 @@ pub(crate) fn about(ui: &mut Ui, label: &str) -> Response {
     response
 }
 
-pub(crate) fn share(ui: &mut Ui, label: &str) -> Response {
+pub(crate) fn copy(ui: &mut Ui, label: &str) -> Response {
     let response = icon_button(ui, label);
-    let center = response.rect.center();
-    let left = center + vec2(-6.0, 0.0);
-    let top = center + vec2(6.0, -6.0);
-    let bottom = center + vec2(6.0, 6.0);
-    let painter = ui.painter();
-    let color = ui.visuals().text_color();
-    let stroke = Stroke::new(1.3_f32, color);
-    painter.line_segment([left, top], stroke);
-    painter.line_segment([left, bottom], stroke);
-    for node in [left, top, bottom] {
-        painter.circle_filled(node, 2.5, color);
-    }
+    let at = response.rect.center();
+    let stroke = Stroke::new(1.4, ui.style().interact(&response).text_color());
+    ui.painter().rect_stroke(
+        Rect::from_center_size(at + vec2(2.0, 2.0), vec2(10.0, 11.0)),
+        2,
+        stroke,
+        StrokeKind::Middle,
+    );
+    ui.painter().line(
+        vec![
+            at + vec2(-7.0, 3.0),
+            at + vec2(-7.0, -7.0),
+            at + vec2(3.0, -7.0),
+        ],
+        stroke,
+    );
     response
 }
 

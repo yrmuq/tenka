@@ -103,11 +103,7 @@ pub(crate) fn install_fonts(context: &Context) {
     }
 }
 
-pub(crate) fn modal(context: &Context, id: egui::Id) -> egui::Modal {
-    modal_with_opacity(context, id, 1.0)
-}
-
-pub(crate) fn modal_with_opacity(context: &Context, id: egui::Id, opacity: f32) -> egui::Modal {
+pub(crate) fn modal(context: &Context, id: egui::Id, opacity: f32) -> egui::Modal {
     let modal = egui::Modal::new(id)
         .frame(egui::Frame::window(&context.global_style()))
         .backdrop_color(Color32::TRANSPARENT);
