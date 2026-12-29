@@ -3653,7 +3653,7 @@ dependencies = [
 
 [[package]]
 name = "tenka"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "ashpd",
  "ctrlc",
@@ -3675,7 +3675,7 @@ dependencies = [
 
 [[package]]
 name = "tenka-core"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "image",
  "imagesize",
