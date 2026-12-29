@@ -1,32 +1,144 @@
+mod jpeg;
+mod xmp;
+
 use crate::{Error, Result};
-use image::{ImageDecoder, ImageReader, metadata::Orientation};
+use image::{ImageDecoder, ImageFormat, codecs::webp::WebPDecoder, metadata::Orientation};
 use jpegxl_rs::encode::{JxlEncoder, Metadata};
 use std::io::Cursor;
 
 #[derive(Default)]
 pub(crate) struct Tags {
-    exif: Option<Vec<u8>>,
+    pub exif: Option<Vec<u8>>,
     xmp: Option<Vec<u8>>,
+    xmp_orientation: Option<Orientation>,
+    pub original_only: bool,
+    pub png_icc: bool,
+    pub gamma: Option<png::ScaledFloat>,
+    pub chromaticities: Option<png::SourceChromaticities>,
 }
 
 impl Tags {
     pub fn read(bytes: &[u8]) -> Result<Self> {
-        let mut decoder = ImageReader::new(Cursor::new(bytes))
-            .with_guessed_format()
-            .map_err(|_| Error::Metadata)?
-            .into_decoder()?;
-        if decoder.iptc_metadata()?.is_some() {
+        let mut tags = match image::guess_format(bytes) {
+            Ok(ImageFormat::Jpeg) => jpeg::read(bytes)?,
+            Ok(ImageFormat::Png) => Self::png(bytes)?,
+            Ok(ImageFormat::WebP) => {
+                let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
+                Self {
+                    exif: decoder.exif_metadata()?,
+                    xmp: decoder.xmp_metadata()?,
+                    ..Self::default()
+                }
+            }
+            _ => return Err(Error::Format),
+        };
+        if let Some(raw) = &mut tags.exif
+            && raw.starts_with(b"Exif\0\0")
+        {
+            raw.drain(..6);
+        }
+        if let Some(packet) = &mut tags.xmp {
+            match xmp::normalize(packet) {
+                Ok(direction) => tags.xmp_orientation = direction,
+                Err(_) => tags.original_only = true,
+            }
+        }
+        Ok(tags)
+    }
+
+    fn png(mut bytes: &[u8]) -> Result<Self> {
+        use png::{Decoded, chunk};
+        // The high-level decoder silently ignores malformed ancillary chunks.
+        let mut decoder = png::StreamingDecoder::new();
+        decoder.set_ignore_iccp_chunk(true);
+        let mut remaining = png::Limits::default().bytes;
+        let mut png_icc = false;
+        loop {
+            if bytes.is_empty() {
+                return Err(Error::Metadata);
+            }
+            let (consumed, event) = decoder.update(bytes, None).map_err(|_| Error::Metadata)?;
+            bytes = &bytes[consumed..];
+            match event {
+                Decoded::BadAncillaryChunk(_) => return Err(Error::Metadata),
+                Decoded::ChunkBegin(_, chunk::iCCP) => png_icc = true,
+                Decoded::ChunkBegin(
+                    size,
+                    chunk::eXIf | chunk::iTXt | chunk::zTXt | chunk::tEXt,
+                ) => {
+                    let allocation =
+                        size as usize + std::mem::size_of::<png::text_metadata::ITXtChunk>();
+                    remaining = remaining.checked_sub(allocation).ok_or(Error::Metadata)?;
+                }
+                Decoded::ChunkComplete(chunk::IEND) => break,
+                _ => {}
+            }
+        }
+        let info = decoder.info().ok_or(Error::Metadata)?;
+        let mut tags = Self {
+            png_icc,
+            exif: info.exif_metadata.as_deref().map(<[u8]>::to_vec),
+            ..Self::default()
+        };
+        if info.srgb.is_none() {
+            tags.gamma = info.gama_chunk;
+            tags.chromaticities = info.chrm_chunk;
+        }
+        const XMP: &str = "XML:com.adobe.xmp";
+        for key in info
+            .uncompressed_latin1_text
+            .iter()
+            .map(|t| &t.keyword)
+            .chain(info.compressed_latin1_text.iter().map(|t| &t.keyword))
+        {
+            if key.to_ascii_lowercase().starts_with("raw profile type ") || key == XMP {
+                tags.original_only = true;
+            }
+        }
+        for packet in &info.utf8_text {
+            if packet.keyword != XMP {
+                tags.original_only |= packet
+                    .keyword
+                    .to_ascii_lowercase()
+                    .starts_with("raw profile type ");
+                continue;
+            }
+            if tags.xmp.is_some() {
+                tags.original_only = true;
+                break;
+            }
+            let mut packet = packet.clone();
+            packet.decompress_text().map_err(|_| Error::Metadata)?;
+            tags.xmp = Some(packet.get_text().map_err(|_| Error::Metadata)?.into_bytes());
+        }
+        Ok(tags)
+    }
+
+    pub fn orientation(&self) -> Orientation {
+        self.exif
+            .as_deref()
+            .and_then(Orientation::from_exif_chunk)
+            .or(self.xmp_orientation)
+            .unwrap_or(Orientation::NoTransforms)
+    }
+
+    pub fn needs_pixel_rotation(&self) -> bool {
+        self.orientation() != Orientation::NoTransforms
+            && self
+                .exif
+                .as_deref()
+                .and_then(Orientation::from_exif_chunk)
+                .is_none()
+    }
+
+    pub fn for_pixels(mut self) -> Result<Self> {
+        if self.original_only {
             return Err(Error::Metadata);
         }
-        let mut exif = decoder.exif_metadata()?;
-        if let Some(raw) = &mut exif {
-            if raw.starts_with(b"Exif\0\0") {
-                raw.drain(..6);
-            }
-            let _ = Orientation::remove_from_exif_chunk(raw);
+        if let Some(exif) = &mut self.exif {
+            let _ = Orientation::remove_from_exif_chunk(exif);
         }
-        let xmp = decoder.xmp_metadata()?;
-        Ok(Self { exif, xmp })
+        Ok(self)
     }
 
     pub fn payload_size(&self) -> usize {
@@ -89,3 +201,6 @@ impl Tags {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

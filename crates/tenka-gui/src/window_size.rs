@@ -1,9 +1,9 @@
 use eframe::egui::{self, Context, ViewportCommand};
 
-use crate::{icons, language::Catalog};
+use crate::{dialog, icons::Glyph, language::Catalog, theme, workspace::Palette};
 
-const DEFAULT_WIDTH: u16 = 760;
-const DEFAULT_HEIGHT: u16 = 620;
+const DEFAULT_WIDTH: u16 = 1080;
+const DEFAULT_HEIGHT: u16 = 720;
 const MIN_WIDTH: u16 = 760;
 const MIN_HEIGHT: u16 = 480;
 const MAX_DIMENSION: u16 = 8192;
@@ -66,6 +66,10 @@ impl WindowSize {
         }
     }
 
+    pub(crate) fn resizable(&self) -> bool {
+        self.settings.resizable
+    }
+
     pub fn uppercase_title(&self) -> bool {
         self.uppercase_title
     }
@@ -96,6 +100,13 @@ impl WindowSize {
             .and_then(|value| value.parse().ok())
         {
             self.settings.height = height;
+        }
+        // Older versions saved the locked default even if the user never resized it.
+        if storage.get_string("sidebar_width").is_none()
+            && !self.settings.resizable
+            && (self.settings.width, self.settings.height) == (760, 620)
+        {
+            self.settings = Settings::default();
         }
         self.settings.clamp_size();
         if let Some(uppercase) = storage.get_string("uppercase_title") {
@@ -128,43 +139,40 @@ impl WindowSize {
     }
 
     fn apply(&mut self, context: &Context) {
-        let Settings { resizable, .. } = self.settings;
-        let size = self.settings.size();
-        let minimum = if resizable { MIN_SIZE } else { size };
-        let maximum = if resizable {
-            egui::Vec2::INFINITY
-        } else {
-            size
-        };
-        // Apply the lock after Winit creates its Wayland decoration frame.
-        context.send_viewport_cmd(ViewportCommand::Resizable(resizable));
-        context.send_viewport_cmd(ViewportCommand::MinInnerSize(minimum));
-        context.send_viewport_cmd(ViewportCommand::MaxInnerSize(maximum));
-        context.send_viewport_cmd(ViewportCommand::EnableButtons {
-            close: true,
-            minimized: true,
-            maximize: resizable,
-        });
+        if let Some(screen) = context.input(|input| input.viewport().monitor_size) {
+            let screen = screen * context.zoom_factor();
+            self.settings.width = self.settings.width.min(screen.x as u16);
+            self.settings.height = self.settings.height.min((screen.y - 60.0) as u16);
+            self.settings.clamp_size();
+        }
+
         self.resize_pending = true;
     }
 
     pub fn update(&mut self, context: &Context) {
+        let zoom = context.zoom_factor();
         if std::mem::take(&mut self.starting) {
+            // eframe restores zoom before applying the initial native minimum.
+            if zoom != 1.0 {
+                context.send_viewport_cmd(ViewportCommand::MinInnerSize(MIN_SIZE / zoom));
+            }
             self.apply(context);
             // The first show can still restore geometry from an older build.
             context.request_repaint();
             return;
         }
+        // Store desktop units, independent of keyboard zoom and available without a window position.
         let (fullscreen, maximized, inner_size) = context.input(|input| {
             let viewport = input.viewport();
             (
                 viewport.fullscreen == Some(true),
                 viewport.maximized == Some(true),
-                viewport.inner_rect.map(|rect| rect.size()),
+                (viewport.minimized != Some(true)).then(|| input.viewport_rect().size() * zoom),
             )
         });
         if fullscreen || maximized {
-            if self.resize_pending || !self.settings.resizable {
+            self.last_inner_size = None;
+            if self.resize_pending || (fullscreen && !self.settings.resizable) {
                 let command = if fullscreen {
                     ViewportCommand::Fullscreen(false)
                 } else {
@@ -177,12 +185,14 @@ impl WindowSize {
 
         let previous_size = self.last_inner_size;
         self.last_inner_size = inner_size;
+        // Fixed native limits also disable maximize in KWin. Lock normal geometry and edge drags in Tenka.
         if self.resize_pending || !self.settings.resizable {
             let size = self.settings.size();
             if self.resize_pending
-                || inner_size.is_some_and(|actual| (actual - size).abs().max_elem() > 1.0)
+                || (previous_size != inner_size
+                    && inner_size.is_some_and(|actual| (actual - size).abs().max_elem() > 1.0))
             {
-                context.send_viewport_cmd(ViewportCommand::InnerSize(size));
+                context.send_viewport_cmd(ViewportCommand::InnerSize(size / zoom));
             }
             self.resize_pending = false;
         } else if let (Some(previous), Some(actual)) = (previous_size, inner_size)
@@ -194,62 +204,197 @@ impl WindowSize {
         }
     }
 
-    pub fn show(&mut self, context: &Context, catalog: &Catalog) -> bool {
-        let previous = self.settings;
-        let dialog =
-            egui::Modal::new(egui::Id::unique("tenka_window_settings")).show(context, |ui| {
-                ui.set_width(310.0);
-                ui.horizontal(|ui| {
-                    ui.heading(catalog.text(178));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icons::close(ui, catalog.text(142)).clicked() {
-                            ui.close_kind(egui::UiKind::Modal);
-                        }
+    pub fn show(&mut self, ui: &mut egui::Ui, catalog: &Catalog) {
+        let previous = self.settings.size();
+        dialog::set_width(ui, 398.0);
+        dialog::header(ui, catalog, Glyph::Sliders, 178);
+        dialog::body(ui, |ui| self.controls(ui, catalog));
+        if previous != self.settings.size() {
+            self.apply(ui.ctx());
+            self.update(ui.ctx());
+        }
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui, catalog: &Catalog) {
+        dialog::card(ui).show(ui, |ui| {
+            toggle(ui, catalog.text(179), &mut self.settings.resizable);
+            ui.add_space(4.0);
+            ui.columns(2, |cols| {
+                for (col, (label, value, minimum)) in cols.iter_mut().zip([
+                    (180, &mut self.settings.width, MIN_WIDTH),
+                    (181, &mut self.settings.height, MIN_HEIGHT),
+                ]) {
+                    col.horizontal(|ui| {
+                        ui.set_min_height(32.0);
+                        ui.label(theme::text(catalog.text(label), 14.0, 490.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_sized(
+                                [77.0, 32.0],
+                                egui::DragValue::new(value)
+                                    .range(minimum..=MAX_DIMENSION)
+                                    .update_while_editing(false),
+                            );
+                        });
                     });
-                });
-                ui.checkbox(&mut self.settings.resizable, catalog.text(179));
-                egui::Grid::new("tenka_window_dimensions").show(ui, |ui| {
-                    ui.label(catalog.text(180));
-                    ui.add(
-                        egui::DragValue::new(&mut self.settings.width)
-                            .range(MIN_WIDTH..=MAX_DIMENSION)
-                            .update_while_editing(false),
-                    );
-                    ui.end_row();
-                    ui.label(catalog.text(181));
-                    ui.add(
-                        egui::DragValue::new(&mut self.settings.height)
-                            .range(MIN_HEIGHT..=MAX_DIMENSION)
-                            .update_while_editing(false),
-                    );
-                    ui.end_row();
-                });
-                ui.checkbox(&mut self.uppercase_title, catalog.text(201));
-                for (position, label) in [(ToolsPosition::Center, 203), (ToolsPosition::Left, 204)]
-                {
-                    let mut selected = self.tools_position == position;
-                    if ui.checkbox(&mut selected, catalog.text(label)).changed() {
-                        self.tools_position = if selected {
-                            position
-                        } else {
-                            ToolsPosition::Right
-                        };
-                    }
-                }
-                if ui.button(catalog.text(182)).clicked() {
-                    self.settings = Settings::default();
-                    self.uppercase_title = false;
-                    self.tools_position = ToolsPosition::Right;
                 }
             });
-        if previous != self.settings {
-            self.apply(context);
-            self.update(context);
+        });
+        ui.add_space(6.0);
+        dialog::card(ui).show(ui, |ui| {
+            toggle(ui, catalog.text(201), &mut self.uppercase_title);
+            ui.label(theme::text(catalog.text(370), 14.0, 490.0));
+            let (_, area) = ui.allocate_space(egui::vec2(ui.available_width(), 39.0));
+            crate::segments::segments(
+                ui,
+                area,
+                &mut self.tools_position,
+                &[
+                    (ToolsPosition::Left, catalog.text(371), ""),
+                    (ToolsPosition::Center, catalog.text(372), ""),
+                    (ToolsPosition::Right, catalog.text(373), ""),
+                ],
+                true,
+            );
+        });
+        ui.add_space(8.0);
+        if dialog::action(ui, catalog.text(182), Glyph::Reset).clicked() {
+            self.settings = Settings::default();
+            self.uppercase_title = false;
+            self.tools_position = ToolsPosition::Right;
         }
-        dialog.response.should_close()
-            || (dialog.is_top_modal
-                && !dialog.any_popup_open
-                && context
-                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+    }
+}
+
+fn toggle(ui: &mut egui::Ui, label: &str, value: &mut bool) {
+    use egui::{Rect, Role, Stroke, StrokeKind, WidgetInfo, vec2};
+    let p = Palette::new(ui);
+    let (rect, mut hit) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 35.0), egui::Sense::click());
+    if hit.clicked() {
+        *value = !*value;
+        hit.mark_changed();
+    }
+    hit.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), *value, label));
+    let t = ui.ctx().animate_bool_responsive(hit.id, *value);
+    let track = Rect::from_center_size(rect.right_center() - vec2(19.0, 0.0), vec2(38.0, 22.0));
+    let color = if hit.hovered() || hit.has_focus() {
+        p.ink
+    } else {
+        p.secondary
+    };
+    ui.painter().text(
+        rect.left_center(),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::new(14.0, theme::medium()),
+        color,
+    );
+    ui.painter()
+        .rect_filled(track, 11, p.subtle.lerp_to_gamma(theme::CONVERT_ACCENT, t));
+    if hit.has_focus() || hit.hovered() {
+        ui.painter().rect_stroke(
+            track.expand(1.0),
+            12,
+            Stroke::new(1.0, p.muted),
+            StrokeKind::Inside,
+        );
+    }
+    ui.painter().circle_filled(
+        track.center() + vec2(16.0 * t - 8.0, 0.0),
+        8.0,
+        p.muted.lerp_to_gamma(theme::ACCENT_TEXT, t),
+    );
+    hit.on_hover_cursor(egui::CursorIcon::PointingHand);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{click, render_ui, text_position};
+    use egui::{Pos2, RawInput, Rect, ViewportId};
+
+    #[test]
+    fn restored_zoom_keeps_the_native_minimum_and_starting_size() {
+        let context = Context::default();
+        context.options_mut(|options| options.zoom_factor = 1.5);
+        let mut size = WindowSize::new();
+        let mut render = || render_ui(&context, RawInput::default(), |ui| size.update(ui.ctx()));
+        assert!(
+            render().viewport_output[&ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|c| matches!(c, ViewportCommand::MinInnerSize(s) if *s == MIN_SIZE / 1.5))
+        );
+        assert!(
+            render().viewport_output[&ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|c| matches!(c, ViewportCommand::InnerSize(s) if *s == DEFAULT_SIZE / 1.5))
+        );
+    }
+
+    #[test]
+    fn keyboard_zoom_preserves_desktop_size_and_saved_dimensions() {
+        for unlocked in [false, true] {
+            let context = Context::default();
+            let mut size = WindowSize::new();
+            size.settings.resizable = unlocked;
+            let mut render = |points| {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, points)),
+                    ..Default::default()
+                };
+                render_ui(&context, input, |ui| size.update(ui.ctx()))
+            };
+            render(DEFAULT_SIZE);
+            render(DEFAULT_SIZE);
+            context.set_zoom_factor(1.5);
+            for points in [DEFAULT_SIZE, DEFAULT_SIZE / 1.5] {
+                let output = render(points);
+                assert!(
+                    !output.viewport_output[&ViewportId::ROOT]
+                        .commands
+                        .iter()
+                        .any(|c| matches!(c, ViewportCommand::InnerSize(_)))
+                );
+            }
+            assert_eq!(size.settings.size(), DEFAULT_SIZE);
+        }
+    }
+
+    #[test]
+    fn unlocking_resize_keeps_the_window_maximized() {
+        let context = Context::default();
+        theme::install_fonts(&context);
+        let mut size = WindowSize::new();
+        size.starting = false;
+        let catalog = Catalog::new("en");
+        let mut render = |events| {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, DEFAULT_SIZE)),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .maximized = Some(true);
+            render_ui(&context, input, |ui| size.show(ui, &catalog))
+        };
+        render(vec![]);
+        let pos = text_position(&render(vec![]), catalog.text(179)).unwrap();
+        let output = render(click(pos));
+        assert!(size.resizable());
+        assert!(!size.resize_pending);
+        assert!(
+            !output.viewport_output[&ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|c| matches!(
+                    c,
+                    ViewportCommand::InnerSize(_) | ViewportCommand::Maximized(false)
+                ))
+        );
     }
 }

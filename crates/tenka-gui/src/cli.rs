@@ -181,7 +181,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> i32 {
     let (code, value) = match Command::parse(args) {
         Ok(Some(command)) => {
             match ctrlc::set_handler(|| CANCELLED.store(true, Ordering::Relaxed)) {
-                Ok(()) => run_conversion(command),
+                Ok(()) => run_conversion(command, &CANCELLED, &mut io::stderr().lock()),
                 Err(error) => (
                     1,
                     fatal(problem(
@@ -198,22 +198,41 @@ pub fn run(args: impl Iterator<Item = OsString>) -> i32 {
         }
         Err((id, message)) => (2, fatal(problem(id, "invalid_arguments", message))),
     };
-    if let Err(error) = write_json(&mut io::stdout().lock(), &value) {
-        let _ = writeln!(
-            io::stderr(),
-            "[E236] Could not write the final JSON report: {error}"
+    finish(
+        code,
+        &value,
+        &mut io::stdout().lock(),
+        &mut io::stderr().lock(),
+    )
+}
+
+fn finish(code: i32, value: &Value, report: &mut impl Write, progress: &mut impl Write) -> i32 {
+    if let Err(error) = write_json(report, value) {
+        let detail = problem(
+            236,
+            "write_report",
+            format!(
+                "Could not write the final JSON report: {error}. Files may already have been saved and requested deletions completed."
+            ),
         );
+        let _ = write_json(progress, &json!({"event": "error", "error": detail}));
         return 1;
     }
     code
 }
 
-fn run_conversion(command: Command) -> (i32, Value) {
+fn run_conversion(
+    command: Command,
+    cancelled: &AtomicBool,
+    progress: &mut impl Write,
+) -> (i32, Value) {
     let mut progress_error = None;
-    let report = command.convert(&CANCELLED, |event| {
+    let report = command.convert(cancelled, |event| {
         if progress_error.is_none() {
-            let mut stderr = io::stderr().lock();
-            progress_error = write_json(&mut stderr, &progress_json(event)).err();
+            progress_error = write_json(progress, &progress_json(event)).err();
+            if progress_error.is_some() && command.source_policy == SourcePolicy::DeleteAfterSave {
+                cancelled.store(true, Ordering::Relaxed);
+            }
         }
     });
     let progress_error = progress_error.map(|error| {
@@ -288,17 +307,33 @@ fn run_conversion(command: Command) -> (i32, Value) {
             }
         }
     }
+    let root = (!report.scan_errors.is_empty())
+        .then(|| fs::canonicalize(&command.source).ok())
+        .flatten();
     let scan_errors: Vec<_> = report
         .scan_errors
         .into_iter()
         .map(|error| {
+            let detail = if root.as_ref() == Some(&error.path) {
+                problem(
+                    145,
+                    "open_source_folder",
+                    format!("Could not read the source folder: {}", error.error),
+                )
+            } else {
+                problem(
+                    235,
+                    "read_folder_entry",
+                    format!("Could not read the source folder entry: {}", error.error),
+                )
+            };
             json!({
                 "path": error.path.to_string_lossy(), "path_hex": path_hex(&error.path),
-                "error": problem(235, "read_folder_entry", format!("Could not read the source folder entry: {}", error.error)),
+                "error": detail,
             })
         })
         .collect();
-    let (code, status) = if report.cancelled {
+    let (code, status) = if report.cancelled && progress_error.is_none() {
         (130, "cancelled")
     } else if progress_error.is_some() || failed + deletion_failed + scan_errors.len() > 0 {
         (1, "failed")
@@ -380,7 +415,7 @@ fn file_error(error: &FileError) -> Value {
         {
             Some(SubfolderError::InvalidRelativePath(_)) => (146, "invalid_relative_path"),
             Some(SubfolderError::Create { .. }) => (147, "create_output_subfolder"),
-            None => (229, "create_output_folder"),
+            None => (252, "create_output_folder"),
         },
         FileError::Save(error) => match error {
             SaveError::MissingFileStem => (95, "missing_file_stem"),
@@ -418,6 +453,47 @@ fn write_json(writer: &mut impl Write, value: &Value) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Full;
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("full"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn report_failure_keeps_progress_machine_readable() {
+        let mut output = Vec::new();
+        assert_eq!(finish(0, &json!({}), &mut Full, &mut output), 1);
+        let event: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(event["event"], "error");
+        assert_eq!(event["error"]["error_id"], "E236");
+    }
+
+    #[test]
+    fn broken_progress_stops_destructive_jobs_before_conversion() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("input.png");
+        fs::write(&source, b"not reached").unwrap();
+        for path in [source.as_path(), temp.path()] {
+            let command = Command {
+                source: path.to_owned(),
+                output: temp.path().join("out"),
+                options: Options::default(),
+                mode: OptimizationMode::Best,
+                source_policy: SourcePolicy::DeleteAfterSave,
+            };
+            let (code, report) = run_conversion(command, &AtomicBool::new(false), &mut Full);
+            assert_eq!(code, 1);
+            assert_eq!(report["progress_error"]["error_id"], "E237");
+            assert_eq!(report["files"], json!([]));
+            assert!(source.exists());
+        }
+    }
+
     #[test]
     fn interrupted_scan_does_not_claim_to_have_counted_every_file() {
         assert_eq!(

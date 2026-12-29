@@ -250,7 +250,7 @@ pub fn convert_folder(
             let relative = parent.strip_prefix(&source).map_err(|error| {
                 FileError::Destination(io::Error::new(io::ErrorKind::InvalidInput, error))
             })?;
-            fs::create_dir_all(destination).map_err(FileError::Destination)?;
+            super::prepare_root(destination, source_policy).map_err(FileError::Destination)?;
             let subfolder = create_output_subfolder(destination, relative)
                 .map_err(|error| FileError::Destination(io::Error::other(error)))?;
             if source_policy == SourcePolicy::DeleteAfterSave {

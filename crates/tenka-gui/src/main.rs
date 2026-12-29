@@ -1,19 +1,27 @@
 mod about;
+mod chrome;
 mod cli;
 mod comparison;
 mod comparison_layout;
+mod dialog;
 mod estimate;
 mod file_drop;
 mod icons;
 mod image_info;
 mod jobs;
 mod language;
+mod queue;
+mod segments;
 mod summary;
 mod theme;
+mod thumbnails;
 mod updates;
 #[cfg(target_os = "linux")]
 mod window_icon;
+#[cfg(target_os = "linux")]
+mod window_shape;
 mod window_size;
+mod workspace;
 
 use std::{
     collections::HashSet,
@@ -29,22 +37,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{
-    self, Button, ComboBox, Context, Rect, RichText, ScrollArea, ThemePreference, Ui,
-    scroll_area::ScrollBarVisibility,
-};
+use eframe::egui::{self, Context, Rect, RichText, ScrollArea, ThemePreference, Ui};
 use estimate::{Estimate, InputSize};
 use file_drop::take_dropped_paths;
-use jobs::{Conversion, Event, Failure, InputFile, InputProbe, ScannedInputs};
+use jobs::{Conversion, Event, Failure, InputFile, InputProbe, ScanRequest, ScannedInputs};
 use language::Catalog;
 use summary::Summary;
 use tenka_core::{OptimizationMode, Options, OutputFormat};
 use window_size::{DEFAULT_SIZE as MAIN_WINDOW_SIZE, ToolsPosition, WindowSize};
 
-const ADD_IMAGES_SIZE: egui::Vec2 = egui::vec2(34.0, 30.0);
-const ACTION_GAP: f32 = 15.0;
-const DROP_AREA_SIDE_MARGIN: i8 = 20;
-const SELECTOR_WIDTH: f32 = 96.0;
 const STABLE: bool = cfg!(feature = "stable-channel");
 const APP_ID: &str = if STABLE {
     "io.github.yrmuq.tenka"
@@ -56,7 +57,8 @@ fn app_version() -> &'static str {
     if STABLE || !env!("CARGO_PKG_VERSION_PRE").is_empty() {
         env!("CARGO_PKG_VERSION")
     } else {
-        concat!(env!("CARGO_PKG_VERSION"), "-dev.1")
+        // Zero is reserved for unnumbered local builds. CI injects the draft version.
+        concat!(env!("CARGO_PKG_VERSION"), "-dev.0")
     }
 }
 const APP_ICON: &[u8] = include_bytes!("../../../assets/io.github.yrmuq.tenka.png");
@@ -120,6 +122,8 @@ fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id(APP_ID)
+            .with_decorations(false)
+            .with_transparent(true)
             .with_icon(icon),
         window_builder: Some(Box::new(|window| {
             window
@@ -135,20 +139,75 @@ fn run() -> eframe::Result {
     eframe::run_native(
         app_title(false),
         options,
-        Box::new(|context| Ok(Box::new(Tenka::new(context)))),
+        Box::new(|context| {
+            #[cfg(target_os = "linux")]
+            {
+                window_shape::install(context);
+                file_drop::install(context);
+            }
+            Ok(Box::new(Tenka::new(context)))
+        }),
     )
 }
 
 enum Status {
     Pending,
+    Excluded,
+    ScanFailed { root: PathBuf, error: Failure },
     Running,
     Done(Result<Option<Conversion>, Failure>),
 }
 
+impl Conversion {
+    fn savings(&self) -> i64 {
+        self.source_bytes as i64 - self.bytes as i64
+    }
+}
+
+impl Status {
+    fn output(&self) -> Option<&Conversion> {
+        match self {
+            Self::Done(Ok(Some(output))) => Some(output),
+            _ => None,
+        }
+    }
+
+    fn failure(&self) -> Option<&Failure> {
+        match self {
+            Self::Done(Err(error)) | Self::ScanFailed { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct History {
+    settings: Option<(OutputFormat, OptimizationMode)>,
+    previous: Option<Conversion>,
+    failed_in: Option<u64>,
+}
+
 struct QueueEntry {
+    history: History,
     input: InputFile,
     size: Arc<OnceLock<InputSize>>,
     status: Status,
+}
+
+impl QueueEntry {
+    fn repeatable(
+        &self,
+        destination: Option<&Path>,
+        changed: Option<(OutputFormat, OptimizationMode)>,
+    ) -> bool {
+        matches!(self.status, Status::Done(Ok(_)))
+            && destination.is_some_and(|folder| !self.input.is_nested_output(folder))
+            && changed.is_none_or(|settings| {
+                self.history
+                    .settings
+                    .is_some_and(|previous| previous != settings)
+            })
+    }
 }
 
 struct Batch {
@@ -195,23 +254,34 @@ struct Tenka {
     queue: Vec<QueueEntry>,
     pending: usize,
     errors: usize,
+    excluded: usize,
     known: HashSet<PathBuf>,
+    removed: HashSet<PathBuf>,
     queue_jump: Option<usize>,
-    scan_requests: Sender<Vec<PathBuf>>,
+    scan_requests: Sender<ScanRequest>,
     scanned_inputs: Receiver<ScannedInputs>,
     scans_pending: usize,
     input_probes: Sender<Vec<InputProbe>>,
     file_column_fraction: f32,
+    sidebar_width: f32,
+    thumbnails: thumbnails::Thumbnails,
+    saved_bytes: i64,
     folder: Option<PathBuf>,
     format: OutputFormat,
     mode: OptimizationMode,
     folder_failure: Option<Failure>,
     folder_requests: Vec<Receiver<Result<(), Failure>>>,
-    folder_picker: Option<(Receiver<Option<PathBuf>>, bool)>,
-    add_dialog: Option<Receiver<Vec<PathBuf>>>,
+    folder_picker: Option<(jobs::Picker<Option<PathBuf>>, bool)>,
+    add_dialog: Option<jobs::Picker<Vec<PathBuf>>>,
+    notice: Option<(u16, Instant)>,
+    stopped: Option<(usize, usize, Instant)>,
+    batch_id: u64,
+    batch_error_filter: Option<u64>,
+    completed_errors: usize,
     worker: Option<Batch>,
     batch_summary: Summary,
     completed_summary: Option<Summary>,
+    completion_dialog: dialog::Dialog<summary::Action>,
     open_batch_errors: bool,
     comparison_windows: Vec<Child>,
     comparison_failure: Option<Failure>,
@@ -235,7 +305,7 @@ impl Tenka {
             _ => OptimizationMode::Best,
         };
         context.egui_ctx.set_theme(theme);
-        theme::apply_light_text_contrast(&context.egui_ctx);
+        theme::install_fonts(&context.egui_ctx);
         for appearance in [egui::Theme::Light, egui::Theme::Dark] {
             context.egui_ctx.style_mut_of(appearance, |style| {
                 style.spacing.item_spacing = egui::vec2(10.0, 8.0);
@@ -250,12 +320,6 @@ impl Tenka {
                     .get_mut(&egui::TextStyle::Button)
                     .unwrap()
                     .size = 14.0;
-                style.visuals.selection.bg_fill = if appearance == egui::Theme::Light {
-                    egui::Color32::from_rgb(209, 228, 251)
-                } else {
-                    style.visuals.override_text_color = Some(egui::Color32::from_gray(213));
-                    egui::Color32::from_rgb(31, 68, 108)
-                };
             });
         }
         let mut window_size = WindowSize::new();
@@ -277,12 +341,20 @@ impl Tenka {
             queue: Vec::new(),
             pending: 0,
             errors: 0,
+            excluded: 0,
             known: HashSet::new(),
+            removed: HashSet::new(),
             queue_jump: None,
             scan_requests,
             scanned_inputs,
             scans_pending: 0,
-            input_probes: jobs::probe_inputs(),
+            input_probes: jobs::probe_inputs(&context.egui_ctx),
+            sidebar_width: read("sidebar_width")
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|value| value.is_finite())
+                .unwrap_or(workspace::SIDEBAR_WIDTH),
+            thumbnails: thumbnails::Thumbnails::default(),
+            saved_bytes: 0,
             file_column_fraction: read("file_column_fraction")
                 .and_then(|value| value.parse::<f32>().ok())
                 .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
@@ -297,7 +369,13 @@ impl Tenka {
             worker: None,
             batch_summary: Summary::default(),
             completed_summary: None,
+            completion_dialog: Default::default(),
             open_batch_errors: false,
+            batch_id: 0,
+            batch_error_filter: None,
+            completed_errors: 0,
+            notice: None,
+            stopped: None,
             comparison_windows: Vec::new(),
             comparison_failure: None,
         }
@@ -307,132 +385,17 @@ impl Tenka {
         self.catalog.text(id)
     }
 
-    fn header(&mut self, ui: &mut Ui) {
-        let tools_position = self.window_size.tools_position();
-        egui::Panel::top("navigation")
-            .frame(
-                egui::Frame::side_top_panel(ui.style())
-                    .inner_margin(egui::Margin::symmetric(20, 11)),
-            )
-            .show(ui, |ui| {
-                let center_x = ui.available_rect_before_wrap().center().x;
-                let tools_size = (tools_position == ToolsPosition::Center).then(|| {
-                    let font = egui::TextStyle::Button.resolve(ui.style());
-                    let label = ui.painter().layout_no_wrap(
-                        self.label(183).into(),
-                        font,
-                        ui.visuals().text_color(),
-                    );
-                    let padded = label.size() + 2.0 * ui.spacing().button_padding;
-                    padded.max(ui.spacing().interact_size)
-                });
-                let row = ui.horizontal(|ui| {
-                    ui.add_enabled_ui(self.worker.is_none(), |ui| {
-                        self.quality_selector(ui);
-                        self.format_selector(ui);
-                    });
-                    if tools_position == ToolsPosition::Left {
-                        self.tools_menu(ui);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icons::about(ui, self.label(153)).clicked() {
-                            self.about.open();
-                        }
-                        let theme_label =
-                            format!("{} · {}", self.label(4), self.label(theme_id(self.theme)));
-                        if icons::theme(ui, self.theme, &theme_label).clicked() {
-                            self.theme = match self.theme {
-                                ThemePreference::System => ThemePreference::Light,
-                                ThemePreference::Light => ThemePreference::Dark,
-                                ThemePreference::Dark => ThemePreference::System,
-                            };
-                            self.system_theme.apply(ui.ctx(), self.theme);
-                        }
-
-                        let language = match self.language.as_str() {
-                            "en" => "English",
-                            "ru" => "Русский",
-                            _ => self.label(5),
-                        };
-                        let language_label = format!("{} · {language}", self.label(3));
-                        if icons::globe(ui, &language_label).clicked() {
-                            self.language = match self.language.as_str() {
-                                "en" => "ru",
-                                "ru" => "system",
-                                _ => "en",
-                            }
-                            .into();
-                            self.catalog = Catalog::new(&self.language);
-                        }
-                        if tools_position == ToolsPosition::Right {
-                            self.tools_menu(ui);
-                        }
-                    });
-                });
-                if let Some(size) = tools_size {
-                    let center = egui::pos2(center_x, row.response.rect.center().y);
-                    let rect = Rect::from_center_size(center, size);
-                    ui.put(rect, |ui: &mut Ui| self.tools_menu(ui));
-                }
-            });
-    }
-
-    fn tools_menu(&mut self, ui: &mut Ui) -> egui::Response {
-        ui.menu_button(self.label(183), |ui| {
-            if ui.button(self.label(109)).clicked() {
-                ui.close();
-                self.open_comparison(&[]);
-            }
-        })
-        .response
-    }
-
-    fn format_selector(&mut self, ui: &mut Ui) {
-        ComboBox::from_id_salt("output_format")
-            .selected_text(self.format.name())
-            .width(SELECTOR_WIDTH)
-            .show_ui(ui, |ui| {
-                theme::accent_selection(ui);
-                for format in OutputFormat::ALL {
-                    ui.selectable_value(&mut self.format, format, format.name());
-                }
-            })
-            .response
-            .on_hover_text(self.label(73));
-    }
-
-    fn quality_selector(&mut self, ui: &mut Ui) {
-        let modes = [
-            (OptimizationMode::Best, 111, 114),
-            (OptimizationMode::Balance, 112, 115),
-            (OptimizationMode::Cheap, 113, 116),
-        ];
-        let selected = match self.mode {
-            OptimizationMode::Best => 111,
-            OptimizationMode::Balance => 112,
-            OptimizationMode::Cheap => 113,
-        };
-        ComboBox::from_id_salt("mode")
-            .selected_text(self.label(selected))
-            .width(SELECTOR_WIDTH)
-            .show_ui(ui, |ui| {
-                theme::accent_selection(ui);
-                for (mode, label, hint) in modes {
-                    let label = self.label(label);
-                    let hint = self.label(hint);
-                    ui.selectable_value(&mut self.mode, mode, label)
-                        .on_hover_text(hint);
-                }
-            })
-            .response
-            .on_hover_text(self.label(110));
-    }
-
     fn pending_count(&self) -> usize {
         self.pending
     }
 
     fn reindex(&mut self) {
+        self.saved_bytes = self
+            .queue
+            .iter()
+            .filter_map(|entry| entry.status.output())
+            .map(Conversion::savings)
+            .sum();
         self.pending = self
             .queue
             .iter()
@@ -441,91 +404,94 @@ impl Tenka {
         self.errors = self
             .queue
             .iter()
-            .filter(|e| matches!(e.status, Status::Done(Err(_))))
+            .filter(|e| e.status.failure().is_some())
             .count();
-        self.known = self.queue.iter().map(|e| e.input.key.clone()).collect();
+        self.excluded = self
+            .queue
+            .iter()
+            .filter(|e| matches!(e.status, Status::Excluded))
+            .count();
+        self.known = self
+            .queue
+            .iter()
+            .filter(|e| !matches!(e.status, Status::ScanFailed { .. }))
+            .map(|e| e.input.key.clone())
+            .collect();
     }
 
     fn exclude_output(&mut self) {
-        if let Some(folder) = self.folder.as_deref() {
-            let before = self.queue.len();
-            self.queue.retain(|entry| {
-                !matches!(entry.status, Status::Pending) || !entry.input.is_nested_output(folder)
-            });
-            if before != self.queue.len() {
-                self.reindex();
+        for entry in &mut self.queue {
+            if matches!(entry.status, Status::Pending | Status::Excluded) {
+                entry.status = if self
+                    .folder
+                    .as_deref()
+                    .is_some_and(|path| entry.input.is_nested_output(path))
+                {
+                    Status::Excluded
+                } else {
+                    Status::Pending
+                };
             }
         }
+        self.reindex();
     }
 
-    fn footer(&mut self, ui: &mut Ui) {
-        const FOOTER_HEIGHT: f32 = ADD_IMAGES_SIZE.y + 12.0;
-        egui::Panel::bottom("queue_footer")
-            .exact_size(FOOTER_HEIGHT)
-            .frame(
-                egui::Frame::side_top_panel(ui.style())
-                    .inner_margin(egui::Margin::symmetric(20, 0)),
+    fn clear_feedback(&mut self) {
+        self.notice = None;
+        self.stopped = None;
+        self.comparison_failure = None;
+        self.batch_error_filter = None;
+        self.open_batch_errors = false;
+    }
+
+    fn notify(&mut self, message: u16) {
+        self.stopped = None;
+        self.notice = Some((message, Instant::now()));
+    }
+
+    fn show_notice(&mut self, ctx: &Context) {
+        let (message, started) = if let Some((saved, remaining, time)) = self.stopped {
+            (
+                format!(
+                    "{} · {} {} · {} {}",
+                    self.label(408),
+                    self.label(409),
+                    saved,
+                    self.label(68),
+                    remaining
+                ),
+                time,
             )
-            .show(ui, |ui| {
-                let (strip, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), FOOTER_HEIGHT),
-                    egui::Sense::hover(),
-                );
-                let busy = self.worker.is_some();
-                let button = Rect::from_center_size(strip.center(), ADD_IMAGES_SIZE);
-                let add = ui.put(button, |ui: &mut Ui| {
-                    add_images_button(ui, self.label(150), !busy && self.add_dialog.is_none())
-                });
-                self.show_add_menu(&add);
-                let pending = self.pending_count();
-                if busy {
-                    ui.ctx().request_repaint_after(Duration::from_secs(1));
-                }
-                let estimate = self
-                    .worker
-                    .as_mut()
-                    .and_then(|worker| worker.estimate_seconds(&self.queue));
-                if pending > 0 || estimate.is_some() {
-                    let left =
-                        Rect::from_min_max(strip.min, egui::pos2(button.left(), strip.bottom()));
-                    let mut label = format!("{}  {pending}", self.label(68));
-                    if let Some(seconds) = estimate {
-                        label.push_str(&format!(" / ≈ {}", self.catalog.duration(seconds)));
-                    }
-                    ui.scope_builder(
-                        egui::UiBuilder::new()
-                            .max_rect(left)
-                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        |ui| ui.weak(label),
-                    );
-                }
-                let spinner = Rect::from_min_max(
-                    egui::pos2(strip.right() - ADD_IMAGES_SIZE.x, strip.top()),
-                    strip.max,
-                );
-                if busy || self.scans_pending > 0 {
-                    ui.put(spinner, egui::Spinner::new());
-                }
-                let error_area = Rect::from_min_max(
-                    egui::pos2(button.right(), strip.top()),
-                    egui::pos2(spinner.left() - 4.0, strip.bottom()),
-                );
-                self.conversion_errors(ui, error_area);
+        } else if let Some((id, time)) = self.notice {
+            (self.label(id).to_owned(), time)
+        } else {
+            return;
+        };
+        let Some(left) = Duration::from_secs(3).checked_sub(started.elapsed()) else {
+            self.notice = None;
+            self.stopped = None;
+            return;
+        };
+        ctx.request_repaint_after(left);
+        egui::Area::new(egui::Id::unique("queue_notice"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0., -18.))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.set_max_width((ctx.content_rect().width() - 72.).max(100.));
+                egui::Frame::popup(ui.style())
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.label(
+                            theme::text(message, 14., 540.).color(workspace::Palette::new(ui).ink),
+                        );
+                    });
             });
     }
 
     fn conversion_errors(&mut self, ui: &mut Ui, area: Rect) {
         let open = std::mem::take(&mut self.open_batch_errors);
-        let errors =
-            self.queue
-                .iter()
-                .enumerate()
-                .filter_map(|(index, entry)| match &entry.status {
-                    Status::Done(Err(error)) => Some((index, entry.input.path.as_path(), error)),
-                    _ => None,
-                });
-        let count = self.errors;
-        if count == 0 {
+        if self.errors == 0 {
             return;
         }
         let button = ui
@@ -533,54 +499,105 @@ impl Tenka {
                 egui::UiBuilder::new()
                     .max_rect(area)
                     .layout(egui::Layout::right_to_left(egui::Align::Center)),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    let button = icons::errors(ui, self.label(124));
-                    ui.colored_label(ui.visuals().error_fg_color, count.to_string());
-                    button
-                },
+                |ui| icons::errors(ui, self.label(124), self.errors),
             )
             .inner;
+        if button.clicked() {
+            self.batch_error_filter = None;
+        }
+        let mut copied = false;
         let id = ui.make_persistent_id("conversion_errors_popup");
         if open {
             egui::Popup::open_id(ui.ctx(), id);
         }
-        let jump = egui::Popup::from_toggle_button_response(&button)
-            .id(id)
-            .align(egui::RectAlign::TOP_END)
-            .gap(6.0)
-            .frame(egui::Frame::popup(ui.style()).fill(ui.visuals().panel_fill))
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| self.error_panel(ui, &errors.collect::<Vec<_>>()))
-            .and_then(|response| response.inner);
+        let jump = workspace::popup(
+            egui::Popup::from_toggle_button_response(&button)
+                .id(id)
+                .align(egui::RectAlign::TOP_END)
+                .gap(6.0)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+            440.0,
+            |ui| {
+                let errors = self
+                    .queue
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, entry)| {
+                        if self.batch_error_filter.is_some()
+                            && entry.history.failed_in != self.batch_error_filter
+                        {
+                            return None;
+                        }
+                        entry
+                            .status
+                            .failure()
+                            .map(|error| (index, entry.input.path.as_path(), error))
+                    })
+                    .collect::<Vec<_>>();
+                self.error_panel(ui, &errors, &mut copied)
+            },
+        )
+        .flatten();
+        if copied {
+            self.notify(400);
+        }
         if let Some(index) = jump {
             self.queue_jump = Some(index);
             ui.ctx().request_repaint();
         }
     }
 
-    fn error_panel(&self, ui: &mut Ui, errors: &[(usize, &Path, &Failure)]) -> Option<usize> {
-        const WIDTH: f32 = 520.0;
-        const FILE_WIDTH: f32 = 170.0;
-        const ROW_HEIGHT: f32 = 28.0;
-        ui.set_width(WIDTH);
+    fn error_panel(
+        &self,
+        ui: &mut Ui,
+        errors: &[(usize, &Path, &Failure)],
+        copied: &mut bool,
+    ) -> Option<usize> {
+        const ROW_HEIGHT: f32 = 54.0;
+        let p = workspace::Palette::new(ui);
+        let red = ui.visuals().error_fg_color;
         ui.horizontal(|ui| {
-            ui.strong(self.label(124));
+            ui.add_space(6.0);
+            let (_, mark) = ui.allocate_space(egui::vec2(20.0, 36.0));
+            icons::draw(ui, mark.center(), icons::Glyph::Alert, red);
+            ui.label(
+                theme::text(
+                    self.label(
+                        if self.batch_error_filter.is_some() && self.errors > errors.len() {
+                            410
+                        } else {
+                            124
+                        },
+                    ),
+                    16.0,
+                    620.0,
+                )
+                .color(p.ink),
+            );
+            let count = errors.len().to_string();
+            let width = count.len() as f32 * 9.0 + 15.0;
+            let (badge, _) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
+            ui.painter().rect_filled(badge, 7, red.gamma_multiply(0.13));
+            ui.place(
+                badge,
+                egui::Label::new(theme::text(count, 14.0, 600.0).color(red)),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icons::share(ui, self.label(125)).clicked() {
+                if icons::copy(ui, self.label(125)).clicked() {
                     let text = errors
                         .iter()
                         .map(|(_, path, error)| {
-                            format!("{}\t{}", path_label(path), self.error_description(error))
+                            format!("{}\t{}", path_label(path), error.description(&self.catalog))
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
                     ui.ctx().copy_text(text);
+                    *copied = true;
                 }
             });
         });
         ui.separator();
-        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.spacing_mut().item_spacing.y = 2.0;
         ui.style_mut().interaction.selectable_labels = false;
         ScrollArea::vertical()
             .max_height(224.0)
@@ -597,276 +614,68 @@ impl Tenka {
                         egui::WidgetInfo::labeled(
                             egui::Role::Button,
                             true,
-                            format!("{} · {}", file_name(path), self.error_summary(error)),
+                            format!("{} · {}", file_name(path), error.summary(&self.catalog)),
                         )
                     });
-                    if response.hovered() || response.has_focus() {
-                        ui.painter()
-                            .rect_filled(row, 0, ui.visuals().widgets.hovered.weak_bg_fill);
-                    }
+                    let hover = ui.ctx().animate_bool_responsive(
+                        response.id.with("hover"),
+                        response.hovered() || response.has_focus(),
+                    );
+                    ui.painter()
+                        .rect_filled(row, 8, p.panel.lerp_to_gamma(p.subtle, hover));
                     if response.clicked() {
                         selected = Some(index);
                         ui.close();
                     }
-                    let split = row.left() + FILE_WIDTH;
-                    let file = Rect::from_x_y_ranges(row.left()..=split, row.y_range());
-                    let reason = Rect::from_x_y_ranges(split..=row.right(), row.y_range());
+                    let file = workspace::line(row, row.top() + 4.0, 23.0);
+                    let reason = workspace::line(row, row.center().y, 22.0);
                     queue_cell(ui, file, |ui| {
-                        ui.add(egui::Label::new(file_name(path)).truncate())
-                            .on_hover_text(path_label(path));
+                        ui.add(
+                            egui::Label::new(
+                                theme::text(display_name(ui, path), 14.0, 590.0).color(p.ink),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(display_path(ui, path));
                     });
-                    queue_cell(ui, reason, |ui| self.show_error(ui, error));
+                    queue_cell(ui, reason, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                theme::text(error.summary(&self.catalog), 13.0, 470.0).color(red),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(error.description(&self.catalog));
+                    });
                 }
                 selected
             })
             .inner
     }
 
-    fn show_convert(&mut self, ui: &mut Ui) {
-        let busy = self.worker.is_some();
-        let pending = self.pending_count();
-        let retry = pending == 0 && self.errors > 0;
-        let action_size = egui::vec2(140.0, 27.0);
-        let (actions, _) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), action_size.y),
-            egui::Sense::hover(),
-        );
-        let center = egui::Rect::from_center_size(actions.center(), action_size);
-        let offset = egui::vec2(action_size.x + ui.spacing().item_spacing.x, 0.0);
-        let destination = self
-            .folder
-            .as_deref()
-            .map(path_label)
-            .unwrap_or_else(|| self.label(10).into());
-        let picking = self.folder_picker.is_some();
-        if ui
-            .put(center.translate(-offset), |ui: &mut Ui| {
-                match &self.folder {
-                    Some(path) => icons::output_folder(ui, file_name(path), !busy && !picking),
-                    None => ui.add_enabled(!busy && !picking, Button::new(self.label(9))),
-                }
-            })
-            .on_hover_text(destination)
-            .clicked()
-        {
-            self.start_output_folder_picker(ui.ctx(), false);
-        }
-        if ui
-            .put(center, |ui: &mut Ui| {
-                if let Some(worker) = &self.worker {
-                    ui.add_enabled(
-                        !worker.cancelled.load(Ordering::Relaxed),
-                        Button::new(RichText::new(self.label(130)).color(egui::Color32::WHITE))
-                            .fill(egui::Color32::from_rgb(175, 40, 50)),
-                    )
-                } else {
-                    ui.add_enabled(
-                        (pending > 0 || retry)
-                            && self.scans_pending == 0
-                            && !picking
-                            && self.add_dialog.is_none(),
-                        Button::new(
-                            RichText::new(self.label(if retry { 241 } else { 22 }))
-                                .color(theme::ACCENT_TEXT),
-                        )
-                        .fill(theme::CONVERT_ACCENT),
-                    )
-                }
-            })
-            .clicked()
-        {
-            if let Some(worker) = &self.worker {
-                worker.cancelled.store(true, Ordering::Relaxed);
-            } else {
-                if retry {
-                    for entry in &mut self.queue {
-                        if matches!(entry.status, Status::Done(Err(_))) {
-                            entry.status = Status::Pending;
-                        }
-                    }
-                    self.reindex();
-                }
-                if self.folder.is_some() {
-                    self.start_conversion(ui.ctx());
-                } else {
-                    self.start_output_folder_picker(ui.ctx(), true);
-                }
-            }
-        }
-        let busy = self.worker.is_some();
-        if ui
-            .put(center.translate(offset), |ui: &mut Ui| {
-                ui.add_enabled(
-                    !busy
-                        && self.scans_pending == 0
-                        && !picking
-                        && self.add_dialog.is_none()
-                        && (!self.queue.is_empty() || self.folder.is_some()),
-                    Button::new(self.label(23)),
-                )
-            })
-            .clicked()
-        {
-            self.queue.clear();
-            self.reindex();
-            self.queue_jump = None;
-            self.batch_summary = Summary::default();
-            self.completed_summary = None;
-            self.folder = None;
-            self.folder_failure = None;
-            self.folder_requests.clear();
-            ui.ctx().request_repaint();
-        }
-        ui.add_space((actions.bottom() + ACTION_GAP - ui.next_widget_position().y).max(0.0));
-        if let Some(error) = &self.folder_failure {
-            self.show_error(ui, error);
-        }
-        if let Some(error) = &self.comparison_failure {
-            self.show_error(ui, error);
-        }
-        if self.queue.is_empty() {
-            let hint = self.label(if self.scans_pending > 0 { 149 } else { 152 });
-            let add = empty_drop_area(
-                ui,
-                hint,
-                self.label(150),
-                !busy && self.add_dialog.is_none(),
-            );
-            self.show_add_menu(&add);
-        } else {
-            self.show_queue(ui, busy);
-        }
-    }
-
     fn show_completion(&mut self, context: &Context) {
         let Some(summary) = &self.completed_summary else {
             return;
         };
-        let id = egui::Id::unique("conversion_summary");
-        let section_gap = 6.0;
-        let response = egui::Modal::new(id).show(context, |ui| {
-            ui.set_width(360.0);
-            let header_x = ui.available_rect_before_wrap().x_range();
-            let header = ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::close(ui, self.label(142)).clicked() {
-                        ui.close_kind(egui::UiKind::Modal);
-                    }
-                });
-            });
-            let title = egui::Label::new(RichText::new(self.label(135)).heading());
-            let title_area =
-                Rect::from_x_y_ranges(header_x.expand(-28.0), header.response.rect.y_range());
-            ui.place(title_area, title);
-            ui.add_space(section_gap);
-            self.show_completion_totals(ui, summary, id.with("table_width"));
-            let open_errors = summary.errors > 0
-                && ui
-                    .button(format!("{} · {}", self.label(124), summary.errors))
-                    .clicked();
-            let open_folder = summary.folder().is_some_and(|_| {
-                ui.add_space(section_gap);
-                let size = egui::vec2(0.0, header.response.rect.height());
-                ui.vertical_centered(|ui| ui.add(Button::new(self.label(143)).min_size(size)))
-                    .inner
-                    .clicked()
-            });
-            (open_errors, open_folder)
-        });
-        let (open_errors, open_folder) = response.inner;
-        if open_folder && let Some(folder) = summary.folder() {
+        let Some(action) = self.completion_dialog.show(
+            context,
+            egui::Id::unique("conversion_summary"),
+            true,
+            |ui| summary.show(ui, &self.catalog, self.completed_errors),
+        ) else {
+            return;
+        };
+        if matches!(action, summary::Action::Folder)
+            && let Some(folder) = summary.folder()
+        {
             self.folder_failure = None;
             self.folder_requests
                 .push(jobs::open_folder(context, folder.to_owned()));
         }
-        if open_errors || open_folder || response.should_close() {
-            self.completed_summary = None;
-            self.open_batch_errors = open_errors;
-            context.request_repaint();
-        }
-    }
-
-    fn show_completion_totals(&self, ui: &mut Ui, summary: &Summary, width_id: egui::Id) {
-        const SPACING: egui::Vec2 = egui::vec2(16.0, 6.0);
-        let width = ui.data(|data| data.get_temp::<f32>(width_id).unwrap_or_default());
-        let inset = if width > 0.0 {
-            ((ui.available_width() - width) * 0.5).max(SPACING.x * 0.5)
-        } else {
-            SPACING.x * 0.5
-        };
-        let mut area = ui.available_rect_before_wrap();
-        area.min.x += inset;
-        let mut row_dividers = Vec::with_capacity(4);
-        let grid = ui
-            .scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
-                egui::Grid::new("summary_totals")
-                    .num_columns(2)
-                    .spacing(SPACING)
-                    .show(ui, |ui| {
-                        let top = ui.cursor().top() - SPACING.y * 0.5;
-                        ui.label(self.label(136));
-                        let files = ui.horizontal(|ui| {
-                            ui.label(summary.attempted().to_string());
-                            icons::right_arrow(ui);
-                            ui.label(summary.converted.to_string());
-                        });
-                        ui.end_row();
-                        row_dividers.push(ui.cursor().top() - SPACING.y * 0.5);
-                        ui.label(self.label(137));
-                        ui.horizontal(|ui| {
-                            ui.label(self.catalog.file_size(summary.source_bytes));
-                            icons::right_arrow(ui);
-                            ui.label(self.catalog.file_size(summary.output_bytes));
-                        });
-                        ui.end_row();
-                        row_dividers.push(ui.cursor().top() - SPACING.y * 0.5);
-                        if summary.source_bytes > 0 {
-                            let savings = summary.source_bytes.abs_diff(summary.output_bytes);
-                            let percent =
-                                (savings as f64 / summary.source_bytes as f64 * 100.0).round();
-                            let label = if summary.output_bytes > summary.source_bytes {
-                                139
-                            } else {
-                                138
-                            };
-                            ui.label(self.label(label));
-                            ui.strong(format!(
-                                "{} ({percent:.0}%)",
-                                self.catalog.file_size(savings)
-                            ));
-                            ui.end_row();
-                            row_dividers.push(ui.cursor().top() - SPACING.y * 0.5);
-                        }
-                        ui.label(self.label(140));
-                        ui.label(self.catalog.elapsed(summary.elapsed.as_secs()));
-                        ui.end_row();
-                        if summary.skipped > 0 {
-                            row_dividers.push(ui.cursor().top() - SPACING.y * 0.5);
-                            ui.label(self.label(141));
-                            ui.label(summary.skipped.to_string());
-                            ui.end_row();
-                        }
-                        let bottom = ui.cursor().top() - SPACING.y * 0.5;
-                        (files.response.rect.left(), top..=bottom)
-                    })
-            })
-            .inner;
-        let body = grid.response.rect;
-        if (width - body.width()).abs() > 0.5 {
-            ui.data_mut(|data| data.insert_temp(width_id, body.width()));
-            ui.request_discard("measure completion table width");
-        }
-
-        let (values_x, rows) = grid.inner;
-        let border = Rect::from_x_y_ranges(body.x_range().expand(SPACING.x * 0.5), rows);
-        let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
-        ui.painter()
-            .rect_stroke(border, 0.0, stroke, egui::StrokeKind::Inside);
-        ui.painter()
-            .vline(values_x - SPACING.x * 0.5, border.y_range(), stroke);
-        for row in row_dividers {
-            ui.painter().hline(border.x_range(), row, stroke);
-        }
+        self.open_batch_errors = matches!(action, summary::Action::Errors);
+        self.batch_error_filter = self.open_batch_errors.then_some(self.batch_id);
+        self.completed_summary = None;
+        self.batch_id += 1;
     }
 
     fn output_dialog_directory(&self) -> Option<&Path> {
@@ -892,7 +701,14 @@ impl Tenka {
         if let Some((receiver, start_after_pick)) = &self.folder_picker {
             let start_after_pick = *start_after_pick;
             match receiver.try_recv() {
-                Ok(Some(folder)) => {
+                Ok(Ok(Some(folder))) => {
+                    if self
+                        .folder
+                        .as_ref()
+                        .is_some_and(|previous| previous != &folder)
+                    {
+                        self.notify(405);
+                    }
                     self.folder_picker = None;
                     self.folder = Some(folder);
                     self.exclude_output();
@@ -906,18 +722,32 @@ impl Tenka {
                     }
                     context.request_repaint();
                 }
-                Ok(None) | Err(TryRecvError::Disconnected) => self.folder_picker = None,
+                Ok(Ok(None)) => self.folder_picker = None,
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                    self.folder_picker = None;
+                    self.folder_failure = Some(jobs::picker_failure());
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(receiver) = &self.add_dialog {
             match receiver.try_recv() {
-                Ok(paths) => {
+                Ok(Ok(paths)) => {
                     self.add_dialog = None;
+                    if self
+                        .folder_failure
+                        .as_ref()
+                        .is_some_and(|error| error.label == 258)
+                    {
+                        self.folder_failure = None;
+                    }
                     self.scan_paths(paths);
                 }
                 Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => self.add_dialog = None,
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                    self.add_dialog = None;
+                    self.folder_failure = Some(jobs::picker_failure());
+                }
             }
         }
     }
@@ -936,6 +766,49 @@ impl Tenka {
             });
     }
 
+    fn can_reconvert(&self) -> bool {
+        self.queue
+            .iter()
+            .any(|entry| entry.repeatable(self.folder.as_deref(), Some((self.format, self.mode))))
+    }
+
+    fn previous_output(&self, index: usize) -> Option<&Conversion> {
+        self.queue[index].history.previous.as_ref()
+    }
+
+    fn reconvert(&mut self, context: &Context) {
+        self.repeat(context, None);
+    }
+
+    fn reconvert_entry(&mut self, context: &Context, index: usize) {
+        self.repeat(context, Some(index));
+    }
+
+    fn repeat(&mut self, context: &Context, selected: Option<usize>) {
+        if self.worker.is_some()
+            || self.scans_pending != 0
+            || self.pending != 0
+            || self.folder_picker.is_some()
+            || self.add_dialog.is_some()
+        {
+            return;
+        }
+        let settings = selected.is_none().then_some((self.format, self.mode));
+        for (index, entry) in self.queue.iter_mut().enumerate() {
+            if selected.is_some_and(|i| i != index)
+                || !entry.repeatable(self.folder.as_deref(), settings)
+            {
+                continue;
+            }
+            if let Status::Done(Ok(Some(previous))) =
+                std::mem::replace(&mut entry.status, Status::Pending)
+            {
+                entry.history.previous = Some(previous);
+            }
+        }
+        self.start_conversion(context);
+    }
+
     fn start_conversion(&mut self, context: &Context) {
         let Some(folder) = self.folder.clone() else {
             return;
@@ -945,6 +818,7 @@ impl Tenka {
             return;
         }
         self.folder_failure = None;
+        self.stopped = None;
         let entries: Vec<_> = self
             .queue
             .iter()
@@ -974,334 +848,80 @@ impl Tenka {
         });
     }
 
-    fn show_queue(&mut self, ui: &mut Ui, busy: bool) {
-        const HEADER_HEIGHT: f32 = 30.0;
-        const ROW_HEIGHT: f32 = 42.0;
-        const MIN_COLUMN_WIDTH: f32 = 100.0;
-        const ROW_ACTION_SIZE: egui::Vec2 = egui::vec2(28.0, 28.0);
-        const FOLDER_GAP: f32 = 6.0;
-        const INFO_GAP: f32 = 6.0;
-
-        let content_height = HEADER_HEIGHT + ROW_HEIGHT * self.queue.len() as f32;
-        let (bounds, _) = ui.allocate_exact_size(
-            egui::vec2(
-                ui.available_width(),
-                content_height.min(ui.available_height()),
-            ),
-            egui::Sense::hover(),
-        );
-        let scroll_style = egui::style::ScrollStyle::solid();
-        let scrolls = content_height > bounds.height();
-        let mut table = bounds;
-        if scrolls {
-            table.max.x -= scroll_style.allocated_width();
+    fn handle_drop(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
         }
-        let action_width = (table.width() * 0.1).max(2.0 * ROW_ACTION_SIZE.x);
-        let output_end = (table.width() - action_width).max(0.0);
-        let min_width = MIN_COLUMN_WIDTH.min(output_end * 0.5);
-        let max_width = (output_end - min_width).max(min_width);
-        let file_width = (table.width() * self.file_column_fraction).clamp(min_width, max_width);
-        let split = table.left() + file_width;
-        let output_end_x = table.left() + output_end;
-        let preview_end = (output_end_x + table.right()) * 0.5;
-        let column_rects = |row: Rect| {
-            [
-                Rect::from_x_y_ranges(row.left()..=split, row.y_range()),
-                Rect::from_x_y_ranges(split..=output_end_x, row.y_range()),
-                Rect::from_x_y_ranges(output_end_x..=preview_end, row.y_range()),
-                Rect::from_x_y_ranges(preview_end..=table.right(), row.y_range()),
-            ]
-        };
-        let folder_rect = |cell: Rect| {
-            Rect::from_center_size(
-                egui::pos2(
-                    cell.right() - FOLDER_GAP - ROW_ACTION_SIZE.x * 0.5,
-                    cell.center().y,
-                ),
-                ROW_ACTION_SIZE,
-            )
-        };
-        let info_rect = |cell: Rect| {
-            Rect::from_center_size(
-                egui::pos2(
-                    cell.left() + INFO_GAP + ROW_ACTION_SIZE.x * 0.5,
-                    cell.center().y,
-                ),
-                ROW_ACTION_SIZE,
-            )
-        };
-        let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
-        let header_height = HEADER_HEIGHT.min(table.height());
-        let header_full = Rect::from_min_size(table.min, egui::vec2(table.width(), header_height));
-        let header = Rect::from_min_size(table.min, egui::vec2(output_end, header_height));
-        ui.painter()
-            .rect_filled(header_full, 0, ui.visuals().faint_bg_color);
-        for (cell, title) in column_rects(header).into_iter().zip([28, 76]) {
-            queue_cell(ui, cell, |ui| {
-                ui.strong(self.label(title));
-            });
-        }
-        let body = Rect::from_min_max(header.left_bottom(), table.max);
-        let mut remove = None;
-        let mut compare = None;
-        let mut reveal_path = None;
-        let mut info_path = None;
-        let jump = self.queue_jump.take();
-        let scroll_bounds = Rect::from_min_max(body.min, bounds.max);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(scroll_bounds), |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.spacing_mut().scroll = scroll_style;
-            let mut scroll_area = ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .max_height(body.height())
-                .min_scrolled_height(0.0)
-                .scroll_bar_visibility(if scrolls {
-                    ScrollBarVisibility::AlwaysVisible
-                } else {
-                    ScrollBarVisibility::AlwaysHidden
-                });
-            if let Some(index) = jump {
-                let center = (index as f32 + 0.5) * ROW_HEIGHT;
-                let max_offset = (ROW_HEIGHT * self.queue.len() as f32 - body.height()).max(0.0);
-                let offset = (center - body.height() * 0.5).clamp(0.0, max_offset);
-                scroll_area = scroll_area.vertical_scroll_offset(offset);
-            }
-            scroll_area.id_salt("queue_rows").show_rows(
-                ui,
-                ROW_HEIGHT,
-                self.queue.len(),
-                |ui, rows| {
-                    ui.set_clip_rect(ui.clip_rect().intersect(body));
-                    for index in rows {
-                        let entry = &self.queue[index];
-                        ui.push_id(index, |ui| {
-                            let (row, _) = ui.allocate_exact_size(
-                                egui::vec2(body.width(), ROW_HEIGHT),
-                                egui::Sense::hover(),
-                            );
-                            if index % 2 == 1 {
-                                ui.painter()
-                                    .rect_filled(row, 0, ui.visuals().faint_bg_color);
-                            }
-                            let [mut file, mut output, preview, delete] = column_rects(row);
-                            let input_info = info_rect(file);
-                            if ui
-                                .put(input_info, |ui: &mut Ui| icons::about(ui, self.label(184)))
-                                .clicked()
-                            {
-                                info_path = Some(entry.input.path.clone());
-                            }
-                            let input_folder = folder_rect(file);
-                            file.min.x = input_info.right();
-                            file.max.x = input_folder.left();
-                            queue_cell(ui, file, |ui| {
-                                let show_name = |ui: &mut Ui| {
-                                    ui.add(
-                                        egui::Label::new(file_name(&entry.input.path)).truncate(),
-                                    )
-                                    .on_hover_text(path_label(&entry.input.path));
-                                };
-                                if let Status::Done(Err(error)) = &entry.status {
-                                    ui.vertical(|ui| {
-                                        show_name(ui);
-                                        self.show_error(ui, error);
-                                    });
-                                } else {
-                                    show_name(ui);
-                                }
-                            });
-                            if ui
-                                .put(input_folder, |ui: &mut Ui| {
-                                    icons::reveal_file(ui, self.label(134))
-                                })
-                                .clicked()
-                            {
-                                reveal_path = Some(entry.input.path.clone());
-                            }
-                            let conversion = match &entry.status {
-                                Status::Done(Ok(Some(result))) => Some(result),
-                                _ => None,
-                            };
-                            let output_folder = folder_rect(output);
-                            if let Some(conversion) = conversion {
-                                let output_info = info_rect(output);
-                                if ui
-                                    .put(output_info, |ui: &mut Ui| {
-                                        icons::about(ui, self.label(184))
-                                    })
-                                    .clicked()
-                                {
-                                    info_path = Some(conversion.path.clone());
-                                }
-                                output.min.x = output_info.right();
-                                output.max.x = output_folder.left();
-                            }
-                            queue_cell(ui, output, |ui| {
-                                self.show_output(ui, &entry.status, &mut reveal_path);
-                            });
-                            if let Some(conversion) = conversion
-                                && ui
-                                    .put(output_folder, |ui: &mut Ui| {
-                                        icons::reveal_file(ui, self.label(70))
-                                    })
-                                    .clicked()
-                            {
-                                reveal_path = Some(conversion.path.clone());
-                            }
-                            let compare_rect =
-                                Rect::from_center_size(preview.center(), ROW_ACTION_SIZE);
-                            if ui
-                                .put(compare_rect, |ui: &mut Ui| {
-                                    let enabled = conversion.is_some_and(|c| c.can_compare);
-                                    icons::compare(
-                                        ui,
-                                        self.label(if conversion.is_some() && !enabled {
-                                            242
-                                        } else {
-                                            122
-                                        }),
-                                        enabled,
-                                    )
-                                    .on_disabled_hover_text(
-                                        self.label(if conversion.is_some() { 242 } else { 122 }),
-                                    )
-                                })
-                                .clicked()
-                                && let Some(conversion) = conversion
-                            {
-                                compare = Some([entry.input.path.clone(), conversion.path.clone()]);
-                            }
-                            let remove_rect =
-                                Rect::from_center_size(delete.center(), ROW_ACTION_SIZE);
-                            if ui
-                                .put(remove_rect, |ui: &mut Ui| {
-                                    remove_file_button(ui, self.label(121), !busy)
-                                })
-                                .clicked()
-                            {
-                                remove = Some(index);
-                            }
-                            ui.painter().hline(row.x_range(), row.bottom(), stroke);
-                        });
-                    }
-                },
-            );
-        });
-        ui.painter()
-            .rect_stroke(header_full, 0, stroke, egui::StrokeKind::Inside);
-        ui.painter()
-            .rect_stroke(body, 0, stroke, egui::StrokeKind::Inside);
-        ui.painter().vline(output_end_x, body.y_range(), stroke);
-        ui.painter().vline(preview_end, body.y_range(), stroke);
-        let divider = ui
-            .interact(
-                Rect::from_center_size(
-                    egui::pos2(split, table.center().y),
-                    egui::vec2(10.0, table.height()),
-                ),
-                ui.scope_id().with("queue_column_divider"),
-                egui::Sense::drag(),
-            )
-            .on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
-        let divider_stroke = if divider.hovered() || divider.dragged() {
-            ui.visuals().widgets.hovered.fg_stroke
+        if self.worker.is_some() {
+            self.notify(401);
+        } else if self.folder_picker.is_some()
+            || self.add_dialog.is_some()
+            || self.completed_summary.is_some()
+            || self.about.is_open()
+            || self.image_info.is_open()
+        {
+            self.notify(402);
         } else {
-            stroke
-        };
-        ui.painter().vline(split, table.y_range(), divider_stroke);
-        if divider.dragged() {
-            self.file_column_fraction =
-                (file_width + divider.drag_delta().x).clamp(min_width, max_width) / table.width();
-            ui.ctx().request_repaint();
+            self.scan_paths(paths);
         }
-        // The current batch addresses its entries by index. Only remove rows after it completes.
-        if let Some(index) = remove {
-            self.queue.remove(index);
-            self.reindex();
-            self.finish_summary();
-            ui.ctx().request_repaint();
-        }
-        if let Some(paths) = compare {
-            self.open_comparison(&paths);
-        }
-        if let Some(path) = info_path {
-            self.image_info.open(path);
-        }
-        if let Some(path) = reveal_path {
-            self.folder_failure = None;
-            self.folder_requests.push(jobs::reveal_file(ui.ctx(), path));
-        }
-    }
-
-    fn show_output(&self, ui: &mut Ui, status: &Status, reveal_path: &mut Option<PathBuf>) {
-        match status {
-            Status::Done(Ok(Some(result))) => {
-                let grew = result.bytes > result.source_bytes;
-                let mut text_area = ui.available_rect_before_wrap();
-                if grew {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    text_area.max.x -= icons::INFO_SIZE.x + ui.spacing().item_spacing.x;
-                }
-                ui.scope_builder(egui::UiBuilder::new().max_rect(text_area), |ui| {
-                    ui.add(
-                        egui::Label::new(format!(
-                            "{} -> {}",
-                            self.catalog.file_size(result.source_bytes as u64),
-                            self.catalog.file_size(result.bytes as u64),
-                        ))
-                        .truncate()
-                        .sense(egui::Sense::click()),
-                    )
-                    .on_hover_text(path_label(&result.path))
-                    .context_menu(|ui| {
-                        if ui.button(self.label(70)).clicked() {
-                            *reveal_path = Some(result.path.clone());
-                            ui.close();
-                        }
-                    });
-                });
-                if grew {
-                    icons::info(ui, self.label(129));
-                }
-            }
-            Status::Done(Ok(None)) => {
-                ui.weak("—").on_hover_text(self.label(107));
-            }
-            _ => {
-                ui.weak("—");
-            }
-        }
-    }
-
-    fn show_add_menu(&mut self, button: &egui::Response) {
-        let context = button.ctx.clone();
-        egui::Popup::menu(button).show(|ui| {
-            if self.add_dialog.is_some() {
-                ui.close();
-                return;
-            }
-            if ui.button(self.label(151)).clicked() {
-                ui.close();
-                self.add_dialog = Some(jobs::pick_images(
-                    &context,
-                    self.label(65).into(),
-                    jobs::IMAGE_EXTENSIONS,
-                ));
-            } else if ui.button(self.label(144)).clicked() {
-                ui.close();
-                self.add_dialog = Some(jobs::pick_folder_paths(&context));
-            }
-        });
     }
 
     fn scan_paths(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
-        if self.scan_requests.send(paths).is_ok() {
+        self.request_scan(ScanRequest::Add(paths));
+    }
+
+    fn remove_entry(&mut self, index: usize) {
+        let entry = self.queue.remove(index);
+        self.thumbnails.remove(&entry.input.path);
+        self.removed.insert(entry.input.key);
+        self.reindex();
+        self.finish_summary();
+    }
+
+    fn request_scan(&mut self, request: ScanRequest) {
+        if self.scan_requests.send(request).is_ok() {
             self.scans_pending += 1;
         } else {
             self.input_scanner_stopped();
+        }
+    }
+
+    fn retry_failures(&mut self, context: &Context) {
+        let mut roots = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for entry in &mut self.queue {
+            match &entry.status {
+                Status::Done(Err(_)) => {
+                    self.thumbnails.remove(&entry.input.path);
+                    entry.status = Status::Pending;
+                }
+                Status::ScanFailed { root, .. } => {
+                    roots
+                        .entry(root.clone())
+                        .or_default()
+                        .push(entry.input.path.clone());
+                }
+                _ => {}
+            }
+        }
+        self.exclude_output();
+        if roots.is_empty() {
+            self.convert_or_pick_folder(context);
+        } else {
+            self.request_scan(ScanRequest::RetryFolders(roots));
+        }
+    }
+
+    fn convert_or_pick_folder(&mut self, context: &Context) {
+        if self.pending == 0 {
+            return;
+        }
+        if self.folder.is_some() {
+            self.start_conversion(context);
+        } else {
+            self.start_output_folder_picker(context, true);
         }
     }
 
@@ -1313,14 +933,19 @@ impl Tenka {
         });
     }
 
-    fn poll_scans(&mut self) {
+    fn poll_scans(&mut self, context: &Context) {
         while self.scans_pending > 0 {
             match self.scanned_inputs.try_recv() {
                 Ok(scanned) => {
                     self.scans_pending -= 1;
-                    self.add_inputs(scanned.files);
-                    if let Some(failure) = scanned.failure {
-                        self.folder_failure = Some(failure);
+                    let retry = scanned.retry;
+                    self.apply_scan(scanned);
+                    if retry
+                        && self.scans_pending == 0
+                        && self.folder_picker.is_none()
+                        && self.add_dialog.is_none()
+                    {
+                        self.convert_or_pick_folder(context);
                     }
                     self.finish_summary();
                 }
@@ -1330,17 +955,56 @@ impl Tenka {
         }
     }
 
+    fn apply_scan(&mut self, mut scanned: ScannedInputs) {
+        self.queue.retain(|entry| {
+            !matches!(&entry.status, Status::ScanFailed { root, .. } if scanned.roots.contains(root))
+        });
+        if scanned.retry {
+            scanned
+                .files
+                .retain(|file| !self.removed.contains(&file.key));
+        }
+        if !scanned.retry && scanned.failures.is_empty() {
+            if scanned.files.is_empty() {
+                self.notify(403);
+            } else if scanned
+                .files
+                .iter()
+                .all(|file| self.known.contains(&file.key))
+            {
+                self.queue_jump = self
+                    .queue
+                    .iter()
+                    .position(|row| row.input.key == scanned.files[0].key);
+                self.notify(404);
+            }
+        }
+        self.add_inputs(scanned.files);
+        self.queue
+            .extend(scanned.failures.into_iter().map(|failure| QueueEntry {
+                history: History {
+                    failed_in: Some(self.batch_id),
+                    ..Default::default()
+                },
+                input: failure.input,
+                size: Arc::new(OnceLock::new()),
+                status: Status::ScanFailed {
+                    root: failure.root,
+                    error: failure.error,
+                },
+            }));
+        self.exclude_output();
+    }
+
     fn add_inputs(&mut self, files: impl IntoIterator<Item = InputFile>) {
         let entries: Vec<_> = files
             .into_iter()
             .filter(|input| {
-                !self
-                    .folder
-                    .as_deref()
-                    .is_some_and(|folder| input.is_nested_output(folder))
-                    && self.known.insert(input.key.clone())
+                self.removed.remove(&input.key);
+                self.known.insert(input.key.clone())
             })
             .map(|input| QueueEntry {
+                history: History::default(),
                 input,
                 size: Arc::new(OnceLock::new()),
                 status: Status::Pending,
@@ -1364,6 +1028,14 @@ impl Tenka {
             && self.pending_count() == 0
             && self.batch_summary.attempted() > 0
         {
+            self.completed_errors = self
+                .queue
+                .iter()
+                .filter(|entry| {
+                    entry.history.failed_in == Some(self.batch_id)
+                        && entry.status.failure().is_some()
+                })
+                .count();
             self.completed_summary = Some(std::mem::take(&mut self.batch_summary));
         }
     }
@@ -1384,11 +1056,27 @@ impl Tenka {
                     worker.current = None;
                     self.pending = self.pending.saturating_sub(1);
                     self.errors += usize::from(result.is_err());
+                    if let Ok(Some(output)) = &result {
+                        self.saved_bytes += output.savings();
+                    }
                     self.batch_summary.record(&result);
-                    self.queue[index].status = Status::Done(result);
+                    let entry = &mut self.queue[index];
+                    entry.history.failed_in = result.is_err().then_some(self.batch_id);
+                    if result.is_ok() {
+                        entry.history.settings = Some((self.format, self.mode));
+                    }
+                    if matches!(result, Ok(Some(_))) {
+                        entry.history.previous = None;
+                    }
+                    entry.status = Status::Done(result);
                 }
                 Ok(Event::Interrupted(index)) => self.queue[index].status = Status::Pending,
                 Ok(Event::Finished(elapsed)) => {
+                    if worker.cancelled.load(Ordering::Relaxed) && self.pending > 0 {
+                        self.stopped =
+                            Some((self.batch_summary.converted, self.pending, Instant::now()));
+                        self.notice = None;
+                    }
                     self.batch_summary.elapsed += elapsed;
                     self.worker = None;
                     self.finish_summary();
@@ -1404,6 +1092,7 @@ impl Tenka {
                                 detail: String::new(),
                             });
                             self.batch_summary.record(&failed);
+                            entry.history.failed_in = Some(self.batch_id);
                             entry.status = Status::Done(failed);
                             conversion = true;
                         }
@@ -1465,52 +1154,32 @@ impl Tenka {
     fn show_error(&self, ui: &mut Ui, error: &Failure) {
         ui.add(
             egui::Label::new(
-                RichText::new(self.error_summary(error)).color(ui.visuals().error_fg_color),
+                RichText::new(error.summary(&self.catalog)).color(ui.visuals().error_fg_color),
             )
             .truncate(),
         )
-        .on_hover_text(self.error_description(error));
-    }
-
-    fn error_summary(&self, error: &Failure) -> String {
-        format!("[E{}] {}", error.label, self.label(error.label))
-    }
-
-    fn error_description(&self, error: &Failure) -> String {
-        let summary = self.error_summary(error);
-        if error.detail.is_empty() {
-            summary
-        } else {
-            format!("{summary}\n{}", error.detail)
-        }
+        .on_hover_text(error.description(&self.catalog));
     }
 }
 
 impl eframe::App for Tenka {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let context = &ui.ctx().clone();
         self.window_size.update(context);
         self.system_theme.apply(context, self.theme);
+        self.handle_drop(take_dropped_paths(context));
         self.poll_dialogs(context);
-        let dropped = take_dropped_paths(context);
-        if self.worker.is_none() {
-            self.scan_paths(dropped);
-        }
-        self.poll_scans();
+        self.poll_scans(context);
         self.poll_worker();
         self.poll_folder_requests();
         let previous_language = self.language.clone();
         let previous_theme = self.theme;
-        self.header(ui);
-        if !self.queue.is_empty() {
-            self.footer(ui);
-        }
-        let mut margin = egui::Margin::symmetric(DROP_AREA_SIDE_MARGIN, ACTION_GAP as i8);
-        if self.queue.is_empty() {
-            margin.bottom = margin.left;
-        }
         egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(ui.style()).inner_margin(margin))
+            .frame(egui::Frame::NONE)
             .show(ui, |ui| self.show_convert(ui));
         self.show_completion(context);
         let previous_title = self.window_size.uppercase_title();
@@ -1533,6 +1202,7 @@ impl eframe::App for Tenka {
             }
         }
         self.image_info.show(context, &self.catalog);
+        self.show_notice(context);
         self.poll_comparison_windows(context);
     }
 
@@ -1550,6 +1220,7 @@ impl eframe::App for Tenka {
             "file_column_fraction",
             self.file_column_fraction.to_string(),
         );
+        storage.set_string("sidebar_width", self.sidebar_width.to_string());
         self.window_size.save(storage);
     }
 }
@@ -1578,39 +1249,6 @@ fn theme_id(theme: ThemePreference) -> u16 {
     }
 }
 
-fn empty_drop_area(ui: &mut Ui, hint: &str, button_label: &str, enabled: bool) -> egui::Response {
-    let (area, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
-    ui.painter().rect_stroke(
-        area,
-        0,
-        ui.visuals().widgets.noninteractive.bg_stroke,
-        egui::StrokeKind::Inside,
-    );
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(area)
-            .layout(egui::Layout::top_down(egui::Align::Center)),
-        |ui| {
-            let content_height = ui.text_style_height(&egui::TextStyle::Body)
-                + ui.spacing().item_spacing.y
-                + ADD_IMAGES_SIZE.y;
-            ui.add_space(((area.height() - content_height) * 0.5).max(0.0));
-            ui.label(hint);
-            add_images_button(ui, button_label, enabled)
-        },
-    )
-    .inner
-}
-
-fn add_images_button(ui: &mut Ui, label: &str, enabled: bool) -> egui::Response {
-    let response = ui.add_enabled(
-        enabled,
-        Button::new(RichText::new("+").size(20.0)).min_size(ADD_IMAGES_SIZE),
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-    response.on_hover_text(label)
-}
-
 fn queue_cell(ui: &mut Ui, cell: Rect, contents: impl FnOnce(&mut Ui)) {
     ui.scope_builder(
         egui::UiBuilder::new()
@@ -1623,22 +1261,6 @@ fn queue_cell(ui: &mut Ui, cell: Rect, contents: impl FnOnce(&mut Ui)) {
     );
 }
 
-fn remove_file_button(ui: &mut Ui, label: &str, enabled: bool) -> egui::Response {
-    let response = ui.add_enabled(enabled, Button::new("").frame_when_inactive(false));
-    let center = response.rect.center();
-    let mut color = ui.visuals().error_fg_color;
-    if !enabled {
-        color = color.gamma_multiply(0.45);
-    }
-    let stroke = egui::Stroke::new(1.8_f32, color);
-    for offset in [egui::vec2(5.0, 5.0), egui::vec2(5.0, -5.0)] {
-        ui.painter()
-            .line_segment([center - offset, center + offset], stroke);
-    }
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-    response.on_hover_text(label)
-}
-
 fn path_label(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
@@ -1648,6 +1270,33 @@ fn file_name(path: &Path) -> String {
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
+}
+
+fn display_name(ui: &Ui, path: &Path) -> String {
+    display_text(ui, file_name(path))
+}
+
+fn display_path(ui: &Ui, path: &Path) -> String {
+    display_text(ui, path_label(path))
+}
+
+fn display_text(ui: &Ui, text: String) -> String {
+    if text.is_ascii() {
+        return text;
+    }
+    // Keep distinct names identifiable even if the system has no font for a script.
+    ui.fonts_mut(|fonts| {
+        let font = egui::FontId::proportional(14.0);
+        let mut result = String::new();
+        for c in text.chars() {
+            if c.is_alphanumeric() && !fonts.has_glyph(&font, c) {
+                result.extend(c.escape_unicode());
+            } else {
+                result.push(c);
+            }
+        }
+        result
+    })
 }
 
 #[cfg(test)]
@@ -1675,7 +1324,7 @@ mod tests {
         output
     }
 
-    fn text_position(output: &FullOutput, label: &str) -> Option<Pos2> {
+    pub(super) fn text_position(output: &FullOutput, label: &str) -> Option<Pos2> {
         output.shapes.iter().find_map(|shape| {
             let Shape::Text(text) = &shape.shape else {
                 return None;
@@ -1720,17 +1369,34 @@ mod tests {
         assert_eq!(app.format, OutputFormat::JpegXl);
 
         assert_eq!(app.file_column_fraction, 0.5);
+        assert_eq!(app.sidebar_width, workspace::SIDEBAR_WIDTH);
+        app.sidebar_width = 354.0;
         app.file_column_fraction = 0.63;
         app.mode = OptimizationMode::Cheap;
         app.format = OutputFormat::Webp;
         app.save(&mut storage);
         let restarted = start(&storage);
         assert_eq!(restarted.file_column_fraction, 0.63);
+        assert_eq!(restarted.sidebar_width, 354.0);
         assert_eq!(restarted.mode, OptimizationMode::Cheap);
         assert_eq!(restarted.format, OutputFormat::Webp);
         assert_eq!(restarted.language, "en");
         assert!(!restarted.window_size.uppercase_title());
         assert_eq!(restarted.window_size.tools_position(), ToolsPosition::Right);
+
+        storage.set_string("window_width", "760".into());
+        storage.set_string("window_height", "620".into());
+        let check_size = |settings: &MemoryStorage| {
+            let mut saved = MemoryStorage::default();
+            start(settings).save(&mut saved);
+            (
+                saved.get_string("window_width").unwrap(),
+                saved.get_string("window_height").unwrap(),
+            )
+        };
+        assert_eq!(check_size(&storage), ("760".into(), "620".into()));
+        storage.remove_string("sidebar_width");
+        assert_eq!(check_size(&storage), ("1080".into(), "720".into()));
 
         storage.set_string("window_resizable", "true".into());
         storage.set_string("window_width", "900".into());
@@ -1768,6 +1434,167 @@ mod tests {
     }
 
     #[test]
+    fn screen_reader_receives_language_and_active_format_and_wayland_offers_a_button() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.catalog = Catalog::new("en");
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("file_drop"), false));
+        let frame = render_ui(
+            &ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, MAIN_WINDOW_SIZE)),
+                ..Default::default()
+            },
+            |ui| app.show_convert(ui),
+        );
+        assert!(text_position(&frame, app.label(406)).is_some());
+        assert!(text_position(&frame, app.label(277)).is_none());
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Language · System"))
+        );
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("JPEG XL")
+                    && node.toggled() == Some(egui::accesskit::Toggled::True))
+        );
+    }
+
+    #[test]
+    fn only_the_automatic_language_has_an_a_on_the_globe() {
+        let ctx = Context::default();
+        let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let mut render = |events| {
+            let frame = render_ui(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, MAIN_WINDOW_SIZE)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.show_convert(ui),
+            );
+            (app.language.clone(), text_position(&frame, "A"))
+        };
+        let (_, mark) = render(vec![]);
+        let pos = mark.unwrap();
+        for choice in ["en", "ru", "system"] {
+            render(click(pos));
+            let (language, mark) = render(vec![]);
+            assert_eq!(language, choice);
+            assert_eq!(mark.is_some(), choice == "system");
+        }
+    }
+
+    #[test]
+    fn adding_files_reports_duplicates_empty_folders_and_blocked_drops() {
+        let ctx = Context::default();
+        let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let path = PathBuf::from("first.png");
+        let scanned = |files| ScannedInputs {
+            files,
+            roots: vec![],
+            failures: vec![],
+            retry: false,
+        };
+        app.apply_scan(scanned(vec![]));
+        assert_eq!(app.notice.unwrap().0, 403);
+        app.add_inputs([InputFile::from(path.clone())]);
+        app.apply_scan(scanned(vec![InputFile::from(path)]));
+        assert_eq!(app.notice.unwrap().0, 404);
+        assert_eq!(app.queue_jump, Some(0));
+        assert_eq!(app.queue.len(), 1);
+
+        let (send, receive) = std::sync::mpsc::channel();
+        app.folder_picker = Some((receive, true));
+        app.handle_drop(vec!["second.png".into()]);
+        assert_eq!(app.scans_pending, 0);
+        assert_eq!(app.notice.unwrap().0, 402);
+        send.send(Ok(None)).unwrap();
+        app.poll_dialogs(&ctx);
+        assert!(app.folder_failure.is_none() && app.worker.is_none());
+        let (send, receive) = std::sync::mpsc::channel();
+        app.add_dialog = Some(receive);
+        send.send(Err(jobs::picker_failure())).unwrap();
+        app.poll_dialogs(&ctx);
+        assert_eq!(app.folder_failure.as_ref().unwrap().label, 258);
+
+        app.completed_summary = Some(Summary::default());
+        app.handle_drop(vec!["third.png".into()]);
+        app.completed_summary = None;
+        app.about.open();
+        app.handle_drop(vec!["fourth.png".into()]);
+        assert_eq!(app.scans_pending, 0);
+        assert_eq!(app.pending, 1);
+    }
+
+    #[test]
+    fn repeating_a_conversion_preserves_the_previous_result_and_reports_blocked_drops() {
+        let ctx = Context::default();
+        let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let temp = tempfile::tempdir().unwrap();
+        let previous = temp.path().join("photo.jxl");
+        std::fs::write(&previous, b"saved").unwrap();
+        app.folder = Some(temp.path().to_owned());
+        app.add_inputs([InputFile::from(temp.path().join("missing.png"))]);
+        app.queue[0].status = Status::Done(Ok(Some(Conversion {
+            source_bytes: 20,
+            bytes: 5,
+            can_compare: true,
+            path: previous.clone(),
+        })));
+        app.queue[0].history.settings = Some((app.format, app.mode));
+        app.reindex();
+        assert!(!app.can_reconvert());
+        app.format = OutputFormat::Webp;
+        assert!(app.can_reconvert());
+        app.reconvert(&ctx);
+        app.handle_drop(vec![temp.path().join("extra.png")]);
+        assert_eq!(app.notice.unwrap().0, 401);
+        assert_eq!(app.scans_pending, 0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.worker.is_some() && Instant::now() < deadline {
+            app.poll_worker();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.errors, 1);
+        assert_eq!(app.previous_output(0).unwrap().path, previous);
+        assert_eq!(std::fs::read(previous).unwrap(), b"saved");
+    }
+
+    #[test]
+    fn earlier_errors_are_not_reported_again_after_a_successful_batch() {
+        let ctx = Context::default();
+        let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.add_inputs(["bad.jpg", "ok.png"].map(|file| InputFile::from(PathBuf::from(file))));
+        app.queue[0].status = Status::Done(Err(Failure {
+            label: 48,
+            detail: String::new(),
+        }));
+        app.queue[0].history.failed_in = Some(0);
+        app.batch_id = 1;
+        app.queue[1].status = Status::Done(Ok(None));
+        app.batch_summary.record(&Ok(None));
+        app.reindex();
+        app.finish_summary();
+        assert_eq!(app.errors, 1);
+        assert_eq!(app.completed_errors, 0);
+        let mut render = || {
+            render_ui(&ctx, RawInput::default(), |ui| {
+                app.show_completion(ui.ctx())
+            })
+        };
+        render();
+        let frame = render();
+        assert!(text_position(&frame, app.label(135)).is_some());
+        assert!(text_position(&frame, &format!("{} · 1", app.label(124))).is_none());
+    }
+
+    #[test]
     fn about_opens_from_the_header_and_hides_window_settings_behind_the_logo() {
         use eframe::App as _;
 
@@ -1788,48 +1615,27 @@ mod tests {
         };
         let check_toolbar = |frame: &FullOutput, position| {
             let center = MAIN_WINDOW_SIZE.x * 0.5;
-            let quality = text_position(frame, "Best").unwrap().x;
-            let format = text_position(frame, "JPEG XL").unwrap().x;
-            let tools = text_position(frame, "Tools").unwrap().x;
-            assert!(quality < format && format < center);
+            let quality = text_position(frame, "Best").unwrap();
+            let format = text_position(frame, "JPEG XL").unwrap();
+            let tools = text_position(frame, "Compare").unwrap().x;
+            assert!(quality.x > center && format.x > center && quality.y > format.y);
             match position {
-                ToolsPosition::Left => assert!(format < tools && tools < center),
-                ToolsPosition::Center => assert!((tools - center).abs() <= 1.0),
+                ToolsPosition::Left => assert!(tools < center),
+                ToolsPosition::Center => assert!((tools - center).abs() <= 18.0),
                 ToolsPosition::Right => {
-                    let globe = frame
-                        .shapes
-                        .iter()
-                        .find_map(|shape| match &shape.shape {
-                            Shape::Circle(circle) if circle.radius == 8.0 => Some(circle.center.x),
-                            _ => None,
-                        })
-                        .unwrap();
-                    assert!(tools > center && tools < globe && globe - tools < 70.0);
+                    let globe = text_position(frame, "A").expect("automatic language").x;
+                    assert!(tools > center && tools < globe && globe - tools < 150.0);
                 }
             }
         };
         let main = render(Vec::new());
-        assert!(text_position(&main, app_title(false)).is_none());
+        assert!(text_position(&main, app_title(false)).is_some());
         check_toolbar(&main, ToolsPosition::Right);
-        let drop_area = main
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                Shape::Rect(rect)
-                    if rect.rect.width() > 700.0
-                        && rect.rect.height() > 300.0
-                        && rect.fill == egui::Color32::TRANSPARENT
-                        && !rect.stroke.is_empty() =>
-                {
-                    Some(rect.rect)
-                }
-                _ => None,
-            })
-            .unwrap();
-        let margin = f32::from(DROP_AREA_SIDE_MARGIN);
-        assert!((drop_area.left() - margin).abs() <= 1.0);
-        assert!((MAIN_WINDOW_SIZE.x - drop_area.right() - margin).abs() <= 1.0);
-        assert!((MAIN_WINDOW_SIZE.y - drop_area.bottom() - margin).abs() <= 1.0);
+        let drop_here = text_position(&main, "Drop files or folders here").unwrap();
+        let add_files = text_position(&main, "Add files").unwrap();
+        let center_x = (MAIN_WINDOW_SIZE.x - workspace::SIDEBAR_WIDTH) * 0.5;
+        assert!((drop_here.x - center_x).abs() < 2.0);
+        assert!(add_files.y > drop_here.y && add_files.y < MAIN_WINDOW_SIZE.y - 35.0);
         let info = main
             .shapes
             .iter()
@@ -1838,7 +1644,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(info.x > text_position(&main, "A").unwrap().x);
+        assert!((MAIN_WINDOW_SIZE.x - 175.0..MAIN_WINDOW_SIZE.x - 128.0).contains(&info.x));
         render(click(info));
         for _ in 0..3 {
             render(Vec::new());
@@ -1867,7 +1673,9 @@ mod tests {
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
-                Shape::Rect(rect) if rect.brush.is_some() => Some(rect.rect.center()),
+                Shape::Rect(rect) if rect.brush.is_some() && rect.rect.width() > 60.0 => {
+                    Some(rect.rect.center())
+                }
                 _ => None,
             })
             .unwrap();
@@ -1876,36 +1684,39 @@ mod tests {
             assert!(text_position(&render(Vec::new()), "Secret menu").is_none());
         }
         render(click(logo));
-        render(Vec::new());
+        for _ in 0..40 {
+            render(Vec::new());
+        }
         let settings = render(Vec::new());
         for label in [
             "Secret menu",
             "Width",
             "Height",
-            "760",
-            "620",
+            "1080",
+            "720",
             "Use uppercase app title",
-            "Center Tools",
-            "Tools on the left",
+            "Compare position",
+            "Left",
+            "Center",
+            "Right",
             "Reset",
         ] {
             assert!(text_position(&settings, label).is_some(), "{label}");
         }
         assert!(text_position(&settings, "Quality and format on the left").is_none());
         for (option, position) in [
-            ("Center Tools", ToolsPosition::Center),
-            ("Tools on the left", ToolsPosition::Left),
-            ("Tools on the left", ToolsPosition::Right),
-            ("Tools on the left", ToolsPosition::Left),
-            ("Center Tools", ToolsPosition::Center),
-            ("Center Tools", ToolsPosition::Right),
-            ("Tools on the left", ToolsPosition::Left),
+            ("Center", ToolsPosition::Center),
+            ("Left", ToolsPosition::Left),
+            ("Right", ToolsPosition::Right),
+            ("Center", ToolsPosition::Center),
+            ("Center", ToolsPosition::Center),
+            ("Left", ToolsPosition::Left),
         ] {
             let frame = render(Vec::new());
             render(click(text_position(&frame, option).unwrap()));
             check_toolbar(&render(Vec::new()), position);
         }
-        render(click(text_position(&settings, "760").unwrap()));
+        render(click(text_position(&settings, "1080").unwrap()));
         render(Vec::new());
         render(vec![InputEvent::Text("1040".into())]);
         let resized = render(vec![InputEvent::Key {
@@ -1918,15 +1729,16 @@ mod tests {
         assert!(resized.viewport_output[&egui::ViewportId::ROOT]
             .commands
             .iter()
-            .any(|command| matches!(command, egui::ViewportCommand::InnerSize(size) if *size == egui::vec2(1040.0, 620.0))));
+            .any(|command| matches!(command, egui::ViewportCommand::InnerSize(size) if *size == egui::vec2(1040.0, 720.0))));
 
         let unlock = text_position(&render(Vec::new()), "Unlock window resizing").unwrap();
         let output = render(click(unlock));
         assert!(
-            output.viewport_output[&egui::ViewportId::ROOT]
-                .commands
+            output
+                .platform_output
+                .events
                 .iter()
-                .any(|command| matches!(command, egui::ViewportCommand::Resizable(true)))
+                .any(|event| event.widget_info().selected == Some(true))
         );
 
         let title_toggle = text_position(&render(Vec::new()), "Use uppercase app title").unwrap();
@@ -1939,11 +1751,6 @@ mod tests {
         let reset = text_position(&render(Vec::new()), "Reset").unwrap();
         let output = render(click(reset));
         let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
-        assert!(
-            commands
-                .iter()
-                .any(|command| matches!(command, egui::ViewportCommand::Resizable(false)))
-        );
         assert!(commands.iter().any(|command| matches!(command, egui::ViewportCommand::InnerSize(size) if *size == MAIN_WINDOW_SIZE)));
         assert!(commands.iter().any(
             |command| matches!(command, egui::ViewportCommand::Title(title) if title == app_title(false))
@@ -1962,9 +1769,13 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         }]);
+        for _ in 0..40 {
+            render(Vec::new());
+        }
         let about = render(Vec::new());
         assert!(text_position(&about, "Repository").is_some());
         assert!(text_position(&about, app_title(true)).is_some());
+        assert!(!app.window_size.resizable());
     }
 
     #[test]
@@ -2001,7 +1812,7 @@ mod tests {
         };
 
         let empty = render(&mut app, Vec::new(), Vec::new());
-        let add = text_position(&empty, "+").unwrap();
+        let add = text_position(&empty, "Add").unwrap();
         render(&mut app, click(add), Vec::new());
         let menu = render(&mut app, Vec::new(), Vec::new());
         assert!(text_position(&menu, "Add files").is_some());
@@ -2026,10 +1837,54 @@ mod tests {
     }
 
     #[test]
-    fn queue_folder_icons_are_inside_the_file_and_output_columns() {
+    fn settings_work_in_both_languages_at_small_and_large_window_sizes() {
+        for (language, theme, size) in [
+            ("en", ThemePreference::Dark, MAIN_WINDOW_SIZE),
+            ("ru", ThemePreference::Light, window_size::MIN_SIZE),
+        ] {
+            let ctx = Context::default();
+            let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+            app.catalog = Catalog::new(language);
+            app.folder = Some(PathBuf::from("a-long-directory-name-".repeat(12)));
+            app.add_inputs([InputFile::from(PathBuf::from(
+                "a-long-file-name-".repeat(20),
+            ))]);
+            ctx.set_theme(theme);
+            let render = |app: &mut Tenka, events, size| {
+                render_ui(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.show_convert(ui),
+                )
+            };
+            let out = render(&mut app, vec![], size);
+            let webp = text_position(&out, "WebP").unwrap();
+            let cheap = text_position(&out, "Cheap").unwrap();
+            let go = text_position(&out, app.label(22)).unwrap();
+            assert!(webp.y < cheap.y && cheap.y < go.y && go.y < size.y);
+            render(&mut app, click(webp), size);
+            render(&mut app, click(cheap), size);
+            assert_eq!(app.format, OutputFormat::Webp);
+            assert_eq!(app.mode, OptimizationMode::Cheap);
+            let out = render(&mut app, vec![], size);
+            let clear = text_position(&out, app.label(23)).unwrap();
+            render(&mut app, click(clear), size);
+            assert!(app.queue.is_empty() && app.folder.is_none());
+            let zoomed = render(&mut app, vec![], egui::vec2(630.0, 400.0));
+            assert!(text_position(&zoomed, app.label(267)).is_some());
+        }
+    }
+
+    #[test]
+    fn queue_menu_exposes_both_files_and_removal() {
         let ctx = Context::default();
         let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
         app.queue.push(QueueEntry {
+            history: History::default(),
             input: InputFile::from(PathBuf::from("source.jpg")),
             size: Arc::new(OnceLock::new()),
             status: Status::Done(Ok(Some(Conversion {
@@ -2039,36 +1894,48 @@ mod tests {
                 bytes: 1024,
             }))),
         });
-        let rendered = render_ui(
-            &ctx,
-            RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, MAIN_WINDOW_SIZE)),
-                ..Default::default()
-            },
-            |ui| app.show_queue(ui, false),
-        );
-        let mut folders = Vec::new();
-        let mut dividers = Vec::new();
-        for shape in &rendered.shapes {
-            match &shape.shape {
-                Shape::Path(path) if path.closed && path.points.len() == 6 => {
-                    folders.push(Rect::from_points(&path.points));
-                }
-                Shape::LineSegment { points: [a, b], .. }
-                    if a.x == b.x && (a.y - b.y).abs() >= 40.0 =>
-                {
-                    dividers.push(a.x);
-                }
-                _ => {}
-            }
+        app.catalog = Catalog::new("en");
+        let mut render = |events| {
+            render_ui(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, MAIN_WINDOW_SIZE)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.show_convert(ui),
+            )
+        };
+        let initial = render(vec![]);
+        for text in ["source.jpg", "2.0 KiB", "1.0 KiB", "−50%"] {
+            assert!(text_position(&initial, text).is_some(), "{text}");
         }
-        folders.sort_by(|a, b| a.left().total_cmp(&b.left()));
-        dividers.sort_by(f32::total_cmp);
-        assert_eq!(folders.len(), 2);
-        assert_eq!(dividers.len(), 3);
-        assert!(folders[0].right() < dividers[0]);
-        assert!(folders[1].left() > dividers[0]);
-        assert!(folders[1].right() < dividers[1]);
+        let more = initial
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Circle(circle)
+                    if circle.radius == 1.4
+                        && circle.center.x > 600.0
+                        && circle.center.y > 150.0 =>
+                {
+                    Some(circle.center)
+                }
+                _ => None,
+            })
+            .unwrap();
+        render(click(more));
+        let menu = render(vec![]);
+        for text in [
+            "Original details",
+            "Show original in folder",
+            "Result details",
+            "Show result in folder",
+        ] {
+            assert!(text_position(&menu, text).is_some(), "{text}");
+        }
+        render(click(text_position(&menu, "Remove from list").unwrap()));
+        assert!(app.queue.is_empty());
     }
 
     #[test]
@@ -2078,6 +1945,7 @@ mod tests {
         app.catalog = Catalog::new("en");
         app.queue = (0..32)
             .map(|index| QueueEntry {
+                history: History::default(),
                 input: InputFile::from(PathBuf::from(format!("image-{index}.jpg"))),
                 size: Arc::new(OnceLock::new()),
                 status: if index == 31 {
@@ -2100,8 +1968,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    app.footer(ui);
-                    egui::CentralPanel::default().show(ui, |ui| app.show_queue(ui, false));
+                    app.show_convert(ui);
                 },
             )
         };
@@ -2111,17 +1978,41 @@ mod tests {
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
-                Shape::Circle(circle) if circle.radius == 9.0 => Some(circle.center),
+                Shape::Circle(circle) if circle.radius == 9.0 && circle.center.y > 200.0 => {
+                    Some(circle.center)
+                }
                 _ => None,
             })
             .unwrap();
-        render(click(toggle));
+        // The number and the adjacent alert mark form one target.
+        render(click(toggle - egui::vec2(19., 0.)));
         let popup = render(Vec::new());
         let error = text_position(&popup, "[E51] Image exceeds input limits").unwrap();
         render(click(error));
         let queue = render(Vec::new());
         assert!(text_position(&queue, "Conversion errors").is_none());
         assert!(text_position(&queue, "image-31.jpg").is_some());
+    }
+
+    #[test]
+    fn skipped_queue_row_shows_the_status_in_both_languages() {
+        let ctx = Context::default();
+        let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.add_inputs([InputFile::from(PathBuf::from("small.jpg"))]);
+        app.queue[0].status = Status::Done(Ok(None));
+        app.reindex();
+        for (language, skipped) in [("en", "Skipped"), ("ru", "Пропущено")] {
+            app.catalog = Catalog::new(language);
+            let queue = render_ui(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, MAIN_WINDOW_SIZE)),
+                    ..Default::default()
+                },
+                |ui| app.show_convert(ui),
+            );
+            assert!(text_position(&queue, skipped).is_some(), "{language}");
+        }
     }
 
     #[test]
@@ -2205,6 +2096,7 @@ mod tests {
         );
         let summary = app.completed_summary.as_ref().unwrap();
         assert_eq!(summary.attempted(), 3);
+        assert_eq!(app.saved_bytes, 2048);
         assert_eq!(summary.converted, 1);
         assert_eq!(summary.folder(), Some(Path::new("/results")));
 
@@ -2217,12 +2109,14 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    app.footer(ui);
+                    app.show_convert(ui);
                     app.show_completion(ui.ctx());
                 },
             )
         };
-        render(Vec::new());
+        for _ in 0..24 {
+            render(Vec::new());
+        }
         let modal = render(Vec::new());
         for label in [
             "Done",
@@ -2243,57 +2137,59 @@ mod tests {
         let center = MAIN_WINDOW_SIZE.x * 0.5;
         let folder = text_position(&modal, "Folder").unwrap();
         let heading = text_position(&modal, "Done").unwrap();
-        assert!((folder.x - center).abs() < 2.0);
-        assert!((heading.x - center).abs() < 2.0);
-        let stats = text_position(&modal, "Sizes").unwrap();
-        let table = modal
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                Shape::Rect(rect)
-                    if rect.fill == egui::Color32::TRANSPARENT
-                        && !rect.stroke.is_empty()
-                        && rect.rect.contains(stats) =>
-                {
-                    Some(rect.rect)
-                }
-                _ => None,
-            })
-            .unwrap();
-        assert!((table.center().x - center).abs() < 2.0, "{table:?}");
-        assert!(modal.shapes.iter().any(|shape| {
-            matches!(shape.shape, Shape::LineSegment { points: [a, b], .. }
-                if a.x == b.x && (a.y - table.top()).abs() < 1.0
-                    && (b.y - table.bottom()).abs() < 1.0)
-        }));
+        let savings = text_position(&modal, "1.0 KiB (50%)").unwrap();
+        let files = text_position(&modal, "Files").unwrap();
+        // The queue behind the dialog shows the same sizes.
+        let sizes = text_position(&modal, "Sizes").unwrap();
+        let value_x = |label: &str| {
+            modal
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let Shape::Text(t) = &shape.shape else {
+                        return None;
+                    };
+                    let center = t.pos + t.galley.rect.center().to_vec2();
+                    (t.galley.text() == label && (center.y - sizes.y).abs() < 2.0)
+                        .then_some(center.x)
+                })
+                .unwrap()
+        };
+        let before = value_x("2.0 KiB");
+        let after = value_x("1.0 KiB");
+        assert!(heading.x < center && heading.y + 32.0 < savings.y && savings.y < files.y);
+        assert!(sizes.x < before && before < after);
         let button = modal
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
-                Shape::Rect(rect) if rect.rect.width() < 100.0 && rect.rect.contains(folder) => {
+                Shape::Rect(rect)
+                    if rect.fill == theme::CONVERT_ACCENT && rect.rect.contains(folder) =>
+                {
+                    assert!(shape.clip_rect.contains_rect(rect.rect));
                     Some(rect.rect)
                 }
                 _ => None,
             })
             .unwrap();
-        assert!(!modal.shapes.iter().any(|shape| {
-            matches!(shape.shape, Shape::LineSegment { points: [a, b], .. }
-                if a.y == b.y && a.y > table.bottom()
-                    && a.y < button.top() && b.x - a.x > 300.0)
-        }));
+        assert!(button.width() >= 390.0 && (button.center().x - center).abs() < 2.0);
+        let table = Rect::from_x_y_ranges(button.x_range(), savings.y..=button.top());
         let arrow_shafts = modal
             .shapes
             .iter()
             .filter(|shape| {
                 matches!(shape.shape, Shape::LineSegment { points: [a, b], .. }
-                    if a.y == b.y && (b.x - a.x - 10.0).abs() < 0.1)
+                    if table.contains(a) && a.y == b.y && (b.x - a.x - 10.0).abs() < 0.1)
             })
             .count();
         assert_eq!(arrow_shafts, 2);
         render(click(
             text_position(&modal, "Conversion errors · 1").unwrap(),
         ));
-        render(Vec::new());
+        assert!(text_position(&render(Vec::new()), "Done").is_some());
+        for _ in 0..24 {
+            render(Vec::new());
+        }
         let popup = render(Vec::new());
         assert!(text_position(&popup, "Done").is_none());
         assert!(text_position(&popup, "[E51] Image exceeds input limits").is_some());
@@ -2317,7 +2213,9 @@ mod tests {
             )
         };
 
-        render(Vec::new());
+        for _ in 0..24 {
+            render(Vec::new());
+        }
         let modal = render(Vec::new());
         let heading = text_position(&modal, "Done").unwrap();
         let cross = modal
@@ -2336,6 +2234,10 @@ mod tests {
         assert!((cross.y - heading.y).abs() < 3.0);
         assert!(text_position(&modal, "Folder").is_none());
         render(click(cross));
+        assert!(text_position(&render(Vec::new()), "Done").is_some());
+        for _ in 0..24 {
+            render(Vec::new());
+        }
         assert!(app.completed_summary.is_none());
     }
 
@@ -2383,6 +2285,145 @@ mod tests {
             let frame = render(Vec::new());
             assert!(text_position(&frame, label).is_some());
         }
+    }
+
+    #[test]
+    fn display_fallback_keeps_names_distinct_without_changing_copied_paths() {
+        let ctx = Context::default();
+        let paths = ["/Фото/東京.png", "/Фото/图片.png", "/Фото/写真.png"].map(Path::new);
+        render_ui(&ctx, RawInput::default(), |ui| {
+            let names = paths.map(|p| display_name(ui, p));
+            assert_ne!(names[0], names[1]);
+            assert_ne!(names[1], names[2]);
+            for (name, path) in names.iter().zip(paths) {
+                assert!(display_path(ui, path).ends_with(name));
+                assert!(
+                    ui.fonts_mut(|fonts| fonts.has_glyphs(&egui::FontId::proportional(14.0), name))
+                );
+            }
+            assert_eq!(path_label(paths[0]), "/Фото/東京.png");
+        });
+    }
+
+    #[test]
+    fn nested_destination_can_be_changed_both_before_and_after_import() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let nested = root.join("2024");
+        std::fs::create_dir(&nested).unwrap();
+        for name in ["2024/a.png", "2024/b.png", "other.png"] {
+            std::fs::write(root.join(name), []).unwrap();
+        }
+        for preselect in [true, false] {
+            let context = Context::default();
+            let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(context.clone()));
+            let (send, receive) = jobs::input_scanner(&context);
+            send.send(ScanRequest::Add(vec![root.to_owned()])).unwrap();
+            app.folder = preselect.then(|| nested.clone());
+            app.apply_scan(receive.recv_timeout(Duration::from_secs(3)).unwrap());
+            if !preselect {
+                assert_eq!(app.pending, 3);
+                app.folder = Some(nested.clone());
+                app.exclude_output();
+            }
+            assert_eq!((app.pending, app.excluded), (1, 2));
+            let index = app
+                .queue
+                .iter()
+                .position(|row| row.input.path.ends_with("a.png"))
+                .unwrap();
+            app.remove_entry(index);
+            app.folder = Some(root.with_file_name("outside"));
+            app.exclude_output();
+            assert_eq!((app.pending, app.excluded), (2, 0));
+            assert!(
+                app.queue
+                    .iter()
+                    .all(|row| !row.input.path.ends_with("a.png"))
+            );
+        }
+    }
+
+    #[test]
+    fn folder_failure_persists_through_completion_and_retries_only_the_failed_branch() {
+        let ctx = Context::default();
+        let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.catalog = Catalog::new("ru");
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let nested = root.join("Фото");
+        let input = root.join("a.png");
+        std::fs::write(&input, []).unwrap();
+        app.apply_scan(ScannedInputs {
+            files: vec![InputFile::from(input)],
+            roots: vec![root.into()],
+            failures: vec![jobs::ScanFailure {
+                input: InputFile::from(nested.clone()),
+                root: root.into(),
+                error: Failure {
+                    label: 235,
+                    detail: "details".into(),
+                },
+            }],
+            retry: false,
+        });
+        app.folder = Some(root.with_file_name("outside"));
+        app.exclude_output();
+        assert_eq!((app.pending, app.errors), (1, 1));
+        app.queue[0].status = Status::Done(Ok(None));
+        app.batch_summary.record(&Ok(None));
+        app.reindex();
+        app.finish_summary();
+        let mut render = || {
+            render_ui(&ctx, RawInput::default(), |ui| {
+                app.show_completion(ui.ctx())
+            })
+        };
+        render();
+        let frame = render();
+        assert!(text_position(&frame, &format!("{} · 1", app.label(124))).is_some());
+        app.completed_summary = None;
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("recovered.png"), []).unwrap();
+        std::fs::write(root.join("unrelated.png"), []).unwrap();
+        app.retry_failures(&ctx);
+        let scanned = app
+            .scanned_inputs
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert!(scanned.retry);
+        app.apply_scan(scanned);
+        assert_eq!((app.pending, app.errors), (1, 0));
+        assert_eq!(app.queue.len(), 2);
+        assert_eq!(app.queue[1].input.path, nested.join("recovered.png"));
+    }
+
+    #[test]
+    fn removing_failed_row_retains_attempt_count_without_empty_errors_button() {
+        let ctx = Context::default();
+        let mut app = Tenka::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.add_inputs(["a.png", "b.png"].map(|name| InputFile::from(PathBuf::from(name))));
+        let failed = Err(Failure {
+            label: 59,
+            detail: String::new(),
+        });
+        app.batch_summary.record(&failed);
+        app.queue[0].status = Status::Done(failed);
+        app.remove_entry(0);
+        app.queue[0].status = Status::Done(Ok(None));
+        app.batch_summary.record(&Ok(None));
+        app.reindex();
+        app.finish_summary();
+        assert_eq!(app.completed_summary.as_ref().unwrap().attempted(), 2);
+        let mut render = || {
+            render_ui(&ctx, RawInput::default(), |ui| {
+                app.show_completion(ui.ctx())
+            })
+        };
+        render();
+        let frame = render();
+        assert!(text_position(&frame, app.label(135)).is_some());
+        assert!(text_position(&frame, &format!("{} · 1", app.label(124))).is_none());
     }
 
     #[test]

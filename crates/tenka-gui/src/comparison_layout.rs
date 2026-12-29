@@ -1,10 +1,21 @@
-use eframe::egui::{self, Rect, Sense, Ui, pos2, vec2};
-use std::collections::BTreeMap;
+use crate::{theme, workspace::Palette};
+use eframe::egui::{self, Color32, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+const LAYOUT_FILE: &str = "comparison-layouts.json";
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Layout {
     // Each image count has its own row heights and one set of column widths per row.
     grids: BTreeMap<usize, Vec<Vec<f32>>>,
+    #[serde(skip)]
+    changed: BTreeSet<usize>,
+    #[serde(skip)]
+    import_legacy: bool,
 }
 
 fn boundaries(count: usize, length: f32, saved: &[f32]) -> Vec<f32> {
@@ -26,17 +37,69 @@ fn boundaries(count: usize, length: f32, saved: &[f32]) -> Vec<f32> {
 }
 
 impl Layout {
-    pub(super) fn load(storage: Option<&dyn eframe::Storage>) -> Self {
-        storage
-            .and_then(|s| s.get_string("comparison_layout"))
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_default()
+    fn directory() -> Option<PathBuf> {
+        eframe::storage_dir(&format!("{}.compare", crate::APP_ID))
     }
 
-    pub(super) fn save(&self, storage: &mut dyn eframe::Storage) {
-        if let Ok(json) = serde_json::to_string(self) {
-            storage.set_string("comparison_layout", json);
+    fn read(dir: &Path) -> io::Result<Option<Self>> {
+        match fs::read(dir.join(LAYOUT_FILE)) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
         }
+    }
+
+    pub(super) fn load(storage: Option<&dyn eframe::Storage>) -> io::Result<Self> {
+        let legacy = storage.and_then(|s| s.get_string("comparison_layout"));
+        Self::load_from(Self::directory().as_deref(), legacy.as_deref())
+    }
+
+    fn load_from(dir: Option<&Path>, legacy: Option<&str>) -> io::Result<Self> {
+        if let Some(dir) = dir
+            && let Some(saved) = Self::read(dir)?
+        {
+            return Ok(saved);
+        }
+        let Some(json) = legacy else {
+            return Ok(Self::default());
+        };
+        let mut layout: Self = serde_json::from_str(json)?;
+        layout.import_legacy = true;
+        Ok(layout)
+    }
+
+    pub(super) fn save(&mut self) -> io::Result<()> {
+        if self.changed.is_empty() && !self.import_legacy {
+            return Ok(());
+        }
+        let dir = Self::directory().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        fs::create_dir_all(&dir)?;
+        self.save_to(&dir)
+    }
+
+    fn save_to(&mut self, dir: &Path) -> io::Result<()> {
+        if self.changed.is_empty() && !self.import_legacy {
+            return Ok(());
+        }
+        // eframe keeps a private snapshot per process. Merge under a stable lock before replacing the file.
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("comparison-layouts.lock"))?;
+        lock.lock()?;
+        let mut latest = Self::read(dir)?.unwrap_or_default();
+        for (&count, grid) in &self.grids {
+            if self.changed.contains(&count) || !latest.grids.contains_key(&count) {
+                latest.grids.insert(count, grid.clone());
+            }
+        }
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&mut file, &latest)?;
+        file.as_file().sync_all()?;
+        file.persist(dir.join(LAYOUT_FILE))?;
+        *self = latest;
+        Ok(())
     }
 
     pub(super) fn cells(&self, area: Rect, count: usize, captions: bool) -> Vec<Rect> {
@@ -66,10 +129,18 @@ impl Layout {
         cells
     }
 
-    pub(super) fn handles(&mut self, ui: &mut Ui, area: Rect, cells: &[Rect]) {
+    pub(super) fn handles(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        cells: &[Rect],
+        split: bool,
+        hint: &str,
+    ) -> bool {
         let count = cells.len();
         let rows = super::comparison::row_count(count);
         let mut offset = 0;
+        let mut released = false;
         for row in 0..rows {
             let columns = count / rows + usize::from(row < count % rows);
             for col in 0..columns {
@@ -98,19 +169,69 @@ impl Layout {
                 } else {
                     continue;
                 };
-                let response = ui
-                    .interact(
-                        hit,
-                        ui.scope_id().with(("divider", count, axis, index)),
+                let id = ui.scope_id().with(("divider", count, axis, index));
+                let mut response = ui.interact(hit, id, Sense::drag());
+                let grip = split
+                    && hit.width().max(hit.height()) > 60.0
+                    && cell.width().min(cell.height()) >= 40.0;
+                let center = if axis == 0 {
+                    cell.center_top()
+                } else {
+                    cell.left_center()
+                };
+                if grip {
+                    response |= ui.interact(
+                        Rect::from_center_size(center, Vec2::splat(30.0)),
+                        id.with("grip"),
                         Sense::drag(),
-                    )
-                    .on_hover_cursor(cursor);
-                if response.hovered() || response.dragged() {
-                    ui.painter().rect_filled(
-                        hit,
-                        0,
-                        ui.visuals().selection.bg_fill.gamma_multiply(0.55),
                     );
+                }
+                released |= response.drag_stopped();
+                let response = response
+                    .on_hover_and_drag_cursor(cursor)
+                    .on_hover_text(hint);
+                let active = ui
+                    .ctx()
+                    .animate_bool_responsive(id, response.hovered() || response.dragged());
+                let tangent = if axis == 0 { Vec2::X } else { Vec2::Y };
+                let normal = if axis == 0 { Vec2::Y } else { Vec2::X };
+                let span = tangent * hit.size() * 0.5;
+                let line = [hit.center() - span, hit.center() + span];
+                let painter = ui.painter_at(area);
+                if split {
+                    painter.line_segment(line, Stroke::new(3.0, Color32::from_black_alpha(95)));
+                    painter.line_segment(
+                        line,
+                        Stroke::new(
+                            1.5,
+                            Color32::WHITE.lerp_to_gamma(theme::CONVERT_ACCENT, active),
+                        ),
+                    );
+                    if grip {
+                        let radius = 13.0 + 1.5 * active;
+                        painter.circle(
+                            center,
+                            radius,
+                            Color32::WHITE.lerp_to_gamma(theme::CONVERT_ACCENT, active),
+                            Stroke::new(1.0, Color32::from_black_alpha(45)),
+                        );
+                        for side in [-1.0, 1.0] {
+                            let tip = center + normal * side * 6.0;
+                            let start = center + normal * side * 3.0;
+                            painter.line(
+                                vec![start - tangent * 3.0, tip, start + tangent * 3.0],
+                                Stroke::new(1.6, theme::ACCENT_TEXT),
+                            );
+                        }
+                    }
+                } else {
+                    let p = Palette::new(ui);
+                    let color = p.muted.lerp_to_gamma(theme::CONVERT_ACCENT, active);
+                    painter
+                        .line_segment(line, Stroke::new(1.0, p.line.lerp_to_gamma(color, active)));
+                    let offset = tangent * (span.length() * 0.5).min(12.0);
+                    painter
+                        .line_segment([center - offset, center + offset], Stroke::new(2.5, color));
                 }
                 if length > 0.0 && response.dragged() {
                     let grid = self.grids.entry(count).or_default();
@@ -126,17 +247,66 @@ impl Layout {
                     let high = cuts[index + 1] - minimum;
                     cuts[index] = (cuts[index] + delta).clamp(low, high.max(low));
                     grid[axis] = cuts[1..parts].iter().map(|value| value / length).collect();
+                    self.changed.insert(count);
                     ui.ctx().request_repaint();
                 }
             }
             offset += columns;
         }
+        released
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_windows_merge_changes_and_leave_unmodified_grids_alone() {
+        let legacy = r#"{"grids":{"2":[[],[0.5]],"4":[[0.55],[],[]]}}"#;
+        for reverse in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let load = || Layout::load_from(Some(dir), Some(legacy)).unwrap();
+            let mut first = load();
+            let mut second = load();
+            first.grids.insert(2, vec![vec![], vec![0.6]]);
+            first.changed.insert(2);
+            second.grids.insert(3, vec![vec![], vec![0.2, 0.7]]);
+            second.changed.insert(3);
+            if reverse {
+                second.save_to(dir).unwrap();
+                first.save_to(dir).unwrap();
+            } else {
+                first.save_to(dir).unwrap();
+                second.save_to(dir).unwrap();
+            }
+            let restarted = load();
+            assert_eq!(restarted.grids[&2][1], [0.6]);
+            assert_eq!(restarted.grids[&3][1], [0.2, 0.7]);
+            assert_eq!(restarted.grids[&4][0], [0.55]);
+            assert!(!restarted.import_legacy);
+            assert!(restarted.changed.is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_migration_is_retryable_and_does_not_overwrite_unreadable_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let legacy = r#"{"grids":{"2":[[],[0.4]]}}"#;
+        let mut layout = Layout::load_from(Some(dir), Some(legacy)).unwrap();
+        let path = dir.join(LAYOUT_FILE);
+        fs::write(&path, b"incomplete").unwrap();
+        assert!(layout.save_to(dir).is_err());
+        assert!(layout.import_legacy);
+        assert_eq!(fs::read(&path).unwrap(), b"incomplete");
+        fs::remove_file(&path).unwrap();
+        layout.save_to(dir).unwrap();
+        let restarted = Layout::load_from(Some(dir), None).unwrap();
+        assert_eq!(restarted.grids[&2][1], [0.4]);
+    }
+
     #[test]
     fn narrow_windows_allow_fractional_minimums() {
         for count in 2..40 {
@@ -160,6 +330,7 @@ mod tests {
                 ctx.set_theme(theme);
                 let area = Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 400.0));
                 let mut frame = |events| {
+                    let mut released = false;
                     crate::tests::render_ui(
                         &ctx,
                         RawInput {
@@ -172,15 +343,18 @@ mod tests {
                             for (i, &cell) in cells.iter().enumerate() {
                                 ui.interact(cell, ui.scope_id().with(i), Sense::drag());
                             }
-                            layout.handles(ui, area, &cells);
+                            released |= layout.handles(ui, area, &cells, true, "Drag");
                         },
                     );
+                    released
                 };
                 frame(vec![]);
                 let mut press = crate::tests::click(start);
                 press.pop();
                 frame(press);
-                frame(vec![Event::PointerMoved(start + delta)]);
+                assert!(!frame(vec![Event::PointerMoved(start + delta)]));
+                let release = crate::tests::click(start + delta).pop().unwrap();
+                assert!(frame(vec![release]));
                 let cells = layout.cells(area, 4, false);
                 assert_eq!(cells[0].size(), vec2(300.0, 200.0) + delta);
                 assert_eq!(cells[3].max, area.max);

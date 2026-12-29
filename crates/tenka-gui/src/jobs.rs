@@ -1,3 +1,6 @@
+mod picker;
+pub use picker::{Picker, pick_folder, pick_folder_paths, pick_images, picker_failure};
+
 use std::{
     fs::{self, File},
     io::BufReader,
@@ -15,8 +18,8 @@ use eframe::egui::{Color32, ColorImage, Context, Rect, pos2};
 use tenka_core::{
     MAX_INPUT_BYTES, OptimizationMode, Options, OutputFormat, Source,
     files::{
-        SaveError, SubfolderError, create_output_subfolder, read_image_file, save_output_bytes,
-        scan_folder,
+        SaveError, SubfolderError, create_output_subfolder, read_image_file,
+        save_output_bytes_cancellable, scan_folder,
     },
 };
 
@@ -55,7 +58,28 @@ impl InputFile {
 
 pub struct ScannedInputs {
     pub files: Vec<InputFile>,
-    pub failure: Option<Failure>,
+    pub roots: Vec<PathBuf>,
+    pub failures: Vec<ScanFailure>,
+    pub retry: bool,
+}
+
+pub struct ScanFailure {
+    pub input: InputFile,
+    pub root: PathBuf,
+    pub error: Failure,
+}
+
+impl ScanFailure {
+    fn new(root: &Path, path: PathBuf, error: std::io::Error) -> Self {
+        Self {
+            error: Failure {
+                label: if path == root { 145 } else { 235 },
+                detail: error.to_string(),
+            },
+            input: InputFile::from(path),
+            root: root.into(),
+        }
+    }
 }
 
 pub enum Event {
@@ -84,6 +108,7 @@ pub struct InputProbe {
 
 pub struct ComparisonPixels {
     pub dimensions: [usize; 2],
+    pub bytes: usize,
     pub tiles: Vec<(Rect, ColorImage)>,
 }
 
@@ -91,6 +116,21 @@ pub struct ComparisonPixels {
 pub struct Failure {
     pub label: u16,
     pub detail: String,
+}
+
+impl Failure {
+    pub fn summary(&self, catalog: &crate::Catalog) -> String {
+        format!("[E{}] {}", self.label, catalog.text(self.label))
+    }
+
+    pub fn description(&self, catalog: &crate::Catalog) -> String {
+        let mut text = self.summary(catalog);
+        if !self.detail.is_empty() {
+            text.push('\n');
+            text.push_str(&self.detail);
+        }
+        text
+    }
 }
 
 impl From<tenka_core::Error> for Failure {
@@ -169,9 +209,14 @@ pub fn convert(
     })
 }
 
-pub fn input_scanner(context: &Context) -> (Sender<Vec<PathBuf>>, Receiver<ScannedInputs>) {
+pub enum ScanRequest {
+    Add(Vec<PathBuf>),
+    RetryFolders(std::collections::BTreeMap<PathBuf, Vec<PathBuf>>),
+}
+
+pub fn input_scanner(context: &Context) -> (Sender<ScanRequest>, Receiver<ScannedInputs>) {
     let context = context.clone();
-    let (requests, scan) = mpsc::channel::<Vec<PathBuf>>();
+    let (requests, scan) = mpsc::channel();
     let (send, results) = mpsc::channel();
     std::thread::spawn(move || {
         for paths in scan {
@@ -184,11 +229,16 @@ pub fn input_scanner(context: &Context) -> (Sender<Vec<PathBuf>>, Receiver<Scann
     (requests, results)
 }
 
-fn scan_inputs(paths: Vec<PathBuf>) -> ScannedInputs {
+fn scan_inputs(request: ScanRequest) -> ScannedInputs {
+    let (paths, retry) = match request {
+        ScanRequest::Add(paths) => (paths, None),
+        ScanRequest::RetryFolders(roots) => (roots.keys().cloned().collect(), Some(roots)),
+    };
     let mut files = Vec::new();
-    let mut errors = Vec::new();
+    let mut failures = Vec::new();
+    let mut roots = Vec::new();
     for path in paths {
-        if !path.is_dir() {
+        if retry.is_none() && !path.is_dir() {
             files.push(InputFile::from(path));
             continue;
         }
@@ -202,8 +252,22 @@ fn scan_inputs(paths: Vec<PathBuf>) -> ScannedInputs {
             })
             .unwrap_or_default();
         let root = Arc::new(fs::canonicalize(&path).unwrap_or_else(|_| path.clone()));
-        let scan = scan_folder(&path);
-        errors.extend(scan.errors.into_iter().map(|error| error.to_string()));
+        let mut scan = scan_folder(&path);
+        // Keep the original root for mirrored output, but only retry failed branches.
+        if let Some(paths) = retry.as_ref().and_then(|roots| roots.get(&path)) {
+            scan.files
+                .retain(|file| paths.iter().any(|p| file.starts_with(p)));
+            scan.errors.retain(|err| {
+                paths
+                    .iter()
+                    .any(|p| err.path.starts_with(p) || p.starts_with(&err.path))
+            });
+        }
+        failures.extend(
+            scan.errors
+                .into_iter()
+                .map(|e| ScanFailure::new(&path, e.path, e.error)),
+        );
         files.extend(scan.files.into_iter().map(|file| {
             let subfolder = file
                 .strip_prefix(&path)
@@ -217,71 +281,35 @@ fn scan_inputs(paths: Vec<PathBuf>) -> ScannedInputs {
                 path: file,
             }
         }));
+        roots.push(path);
     }
-    let failure = (!errors.is_empty()).then(|| Failure {
-        label: 145,
-        detail: errors.join("\n"),
-    });
-    ScannedInputs { files, failure }
+    ScannedInputs {
+        files,
+        roots,
+        failures,
+        retry: retry.is_some(),
+    }
 }
 
-pub fn probe_inputs() -> Sender<Vec<InputProbe>> {
+pub fn probe_inputs(context: &Context) -> Sender<Vec<InputProbe>> {
+    let context = context.clone();
     let (send, receive) = mpsc::channel::<Vec<InputProbe>>();
     std::thread::spawn(move || {
         for probes in receive {
+            let mut last_update = Instant::now();
             for probe in probes {
                 if let Some(result) = probe.result.upgrade() {
                     let _ = result.set(probe_input(&probe.path));
+                    if last_update.elapsed() >= Duration::from_millis(100) {
+                        context.request_repaint();
+                        last_update = Instant::now();
+                    }
                 }
             }
-        }
-    });
-    send
-}
-
-pub fn pick_images(
-    context: &Context,
-    filter_name: String,
-    extensions: &'static [&'static str],
-) -> Receiver<Vec<PathBuf>> {
-    spawn_dialog(context, move || {
-        rfd::FileDialog::new()
-            .add_filter(&filter_name, extensions)
-            .pick_files()
-            .unwrap_or_default()
-    })
-}
-
-pub fn pick_folder(context: &Context, directory: Option<PathBuf>) -> Receiver<Option<PathBuf>> {
-    spawn_dialog(context, move || {
-        let mut dialog = rfd::FileDialog::new();
-        if let Some(directory) = directory {
-            dialog = dialog.set_directory(directory);
-        }
-        dialog
-            .pick_folder()
-            .map(|path| fs::canonicalize(&path).unwrap_or(path))
-    })
-}
-
-pub fn pick_folder_paths(context: &Context) -> Receiver<Vec<PathBuf>> {
-    spawn_dialog(context, || {
-        rfd::FileDialog::new().pick_folder().into_iter().collect()
-    })
-}
-
-fn spawn_dialog<T: Send + 'static>(
-    context: &Context,
-    run: impl FnOnce() -> T + Send + 'static,
-) -> Receiver<T> {
-    let context = context.clone();
-    let (send, receive) = mpsc::channel();
-    std::thread::spawn(move || {
-        if send.send(run()).is_ok() {
             context.request_repaint();
         }
     });
-    receive
+    send
 }
 
 pub fn reveal_file(context: &Context, path: PathBuf) -> Receiver<Result<(), Failure>> {
@@ -300,21 +328,32 @@ pub fn open_image(context: &Context, path: PathBuf) -> Receiver<Result<(), Failu
     desktop_request(context, path, 200, xdg_open)
 }
 
-fn xdg_open(path: &Path) -> Result<(), String> {
+enum DesktopError {
+    Operation(String),
+    #[cfg(target_os = "linux")]
+    InvalidUri,
+}
+
+impl From<std::io::Error> for DesktopError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Operation(error.to_string())
+    }
+}
+
+fn xdg_open(path: &Path) -> Result<(), DesktopError> {
     use std::process::{Command, Stdio};
 
-    let absolute = std::path::absolute(path).map_err(|error| error.to_string())?;
+    let absolute = std::path::absolute(path)?;
     let status = Command::new("xdg-open")
         .arg(absolute)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .map_err(|error| error.to_string())?;
+        .status()?;
     if status.success() {
         Ok(())
     } else {
-        Err(status.to_string())
+        Err(DesktopError::Operation(status.to_string()))
     }
 }
 
@@ -322,14 +361,21 @@ fn desktop_request(
     context: &Context,
     path: PathBuf,
     label: u16,
-    open: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+    open: impl FnOnce(&Path) -> Result<(), DesktopError> + Send + 'static,
 ) -> Receiver<Result<(), Failure>> {
     let context = context.clone();
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {
-        let result = open(&path).map_err(|detail| Failure {
-            label,
-            detail: format!("{}\n{detail}", path.display()),
+        let result = open(&path).map_err(|error| match error {
+            DesktopError::Operation(detail) => Failure {
+                label,
+                detail: format!("{}\n{detail}", path.display()),
+            },
+            #[cfg(target_os = "linux")]
+            DesktopError::InvalidUri => Failure {
+                label: 251,
+                detail: path.display().to_string(),
+            },
         });
         if send.send(result).is_ok() {
             context.request_repaint();
@@ -339,12 +385,11 @@ fn desktop_request(
 }
 
 #[cfg(target_os = "linux")]
-fn show_in_file_manager(path: &Path, method: &str) -> Result<(), String> {
+fn show_in_file_manager(path: &Path, method: &str) -> Result<(), DesktopError> {
     use zbus::{Connection, Proxy, block_on};
 
-    let absolute = std::path::absolute(path).map_err(|error| error.to_string())?;
-    let uri = url::Url::from_file_path(absolute)
-        .map_err(|()| "The file path could not be converted to a URI".to_owned())?;
+    let absolute = std::path::absolute(path)?;
+    let uri = url::Url::from_file_path(absolute).map_err(|()| DesktopError::InvalidUri)?;
     let uris = [uri.as_str()];
     let result: zbus::Result<()> = block_on(async {
         let connection = Connection::session().await?;
@@ -357,12 +402,12 @@ fn show_in_file_manager(path: &Path, method: &str) -> Result<(), String> {
         .await?;
         proxy.call(method, &(uris.as_slice(), "")).await
     });
-    result.map_err(|error| error.to_string())
+    result.map_err(|error| DesktopError::Operation(error.to_string()))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn show_in_file_manager(_: &Path, _: &str) -> Result<(), String> {
-    Err("Showing files in the desktop file manager is supported on Linux".into())
+fn show_in_file_manager(_: &Path, _: &str) -> Result<(), DesktopError> {
+    Err(DesktopError::Operation(String::new()))
 }
 
 fn probe_input(path: &Path) -> InputSize {
@@ -370,17 +415,16 @@ fn probe_input(path: &Path) -> InputSize {
         return InputSize::default();
     };
     let bytes = metadata.len();
-    let pixels = if bytes <= MAX_INPUT_BYTES {
+    let dimensions = if bytes <= MAX_INPUT_BYTES {
         File::open(path)
             .ok()
             .and_then(|file| Source::probe_dimensions(BufReader::new(file)))
-            .map(|(width, height)| u64::from(width) * u64::from(height))
     } else {
         None
     };
     InputSize {
-        bytes: Some(bytes.min(MAX_INPUT_BYTES + 1)),
-        pixels,
+        bytes: Some(bytes),
+        dimensions,
     }
 }
 
@@ -394,8 +438,12 @@ pub fn load_comparison(
     std::thread::spawn(move || {
         let result = check_input_size(&file)
             .and_then(|()| read_image(&file))
-            .and_then(|bytes| tenka_core::decode_for_comparison(&bytes).map_err(Failure::from))
-            .map(|image| {
+            .and_then(|bytes| {
+                tenka_core::decode_for_comparison(&bytes)
+                    .map(|image| (image, bytes.len()))
+                    .map_err(Failure::from)
+            })
+            .map(|(image, bytes)| {
                 let width = image.width() as usize;
                 let height = image.height() as usize;
                 let pixels = image.as_raw();
@@ -429,6 +477,7 @@ pub fn load_comparison(
                 }
                 ComparisonPixels {
                     dimensions: [width, height],
+                    bytes,
                     tiles,
                 }
             });
@@ -484,13 +533,18 @@ fn convert_one(
                 .filter(|_| !source.relative_folder.as_os_str().is_empty())
                 .map(|root| create_output_subfolder(root, &source.relative_folder))
                 .transpose()?;
+            let Some(path) = save_image(
+                &source.path,
+                mirrored.as_deref().or(folder),
+                output.setting.format(),
+                &output.bytes,
+                cancelled,
+            )?
+            else {
+                return Ok(Break(()));
+            };
             Some(Conversion {
-                path: save_image(
-                    &source.path,
-                    mirrored.as_deref().or(folder),
-                    output.setting.format(),
-                    &output.bytes,
-                )?,
+                path,
                 can_compare: u64::from(width) * u64::from(height) <= tenka_core::MAX_PIXELS
                     && output.bytes.len() as u64 <= MAX_INPUT_BYTES,
                 source_bytes: bytes.len(),
@@ -510,15 +564,15 @@ fn convert_one(
     }))
 }
 
-fn check_input_size(path: &Path) -> Result<(), Failure> {
+pub(crate) fn check_input_size(path: &Path) -> Result<(), Failure> {
     let metadata = fs::metadata(path).map_err(|error| Failure {
         label: 59,
         detail: error.to_string(),
     })?;
     if !metadata.is_file() {
         return Err(Failure {
-            label: 59,
-            detail: "Expected a regular file".into(),
+            label: 250,
+            detail: String::new(),
         });
     }
     if metadata.len() > MAX_INPUT_BYTES {
@@ -528,9 +582,18 @@ fn check_input_size(path: &Path) -> Result<(), Failure> {
 }
 
 pub(crate) fn read_image(path: &Path) -> Result<Vec<u8>, Failure> {
-    read_image_file(path).map_err(|error| Failure {
-        label: 59,
-        detail: error.to_string(),
+    read_image_file(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidInput && !path.is_file() {
+            Failure {
+                label: 250,
+                detail: String::new(),
+            }
+        } else {
+            Failure {
+                label: 59,
+                detail: error.to_string(),
+            }
+        }
     })
 }
 
@@ -539,12 +602,13 @@ fn save_image(
     folder: Option<&Path>,
     format: OutputFormat,
     bytes: &[u8],
-) -> Result<PathBuf, Failure> {
+    cancelled: &AtomicBool,
+) -> Result<Option<PathBuf>, Failure> {
     let folder = folder
         .or_else(|| source.parent())
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    save_output_bytes(source, folder, format, bytes).map_err(|error| {
+    save_output_bytes_cancellable(source, folder, format, bytes, cancelled).map_err(|error| {
         let (label, detail) = match error {
             SaveError::MissingFileStem => (95, source.display().to_string()),
             SaveError::Create(error) => (96, error.to_string()),
@@ -559,6 +623,28 @@ fn save_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_and_file_failures_have_specific_localized_codes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        let failed = |p| ScanFailure::new(path, p, std::io::ErrorKind::PermissionDenied.into());
+        assert_eq!(failed(path.into()).error.label, 145);
+        assert_eq!(failed(path.join("nested")).error.label, 235);
+        let error = check_input_size(path).unwrap_err();
+        assert_eq!(error.label, 250);
+        assert_eq!(read_image(path).unwrap_err().label, 250);
+        for locale in ["en", "ru"] {
+            let catalog = crate::Catalog::new(locale);
+            for label in [145, 235, 250, 251] {
+                assert!(!catalog.text(label).is_empty());
+            }
+            assert_eq!(
+                error.description(&catalog),
+                format!("[E250] {}", catalog.text(250))
+            );
+        }
+    }
 
     #[test]
     fn imported_folders_keep_their_structure_and_existing_outputs() {
@@ -581,8 +667,8 @@ mod tests {
         fs::create_dir_all(existing.parent().unwrap()).unwrap();
         fs::write(&existing, b"existing").unwrap();
 
-        let scanned = scan_inputs(vec![source.clone()]);
-        assert!(scanned.failure.is_none());
+        let scanned = scan_inputs(ScanRequest::Add(vec![source.clone()]));
+        assert!(scanned.failures.is_empty());
         assert_eq!(scanned.files.len(), 2);
         let convert = |input, folder| {
             let Continue(completed) = convert_one(
@@ -625,14 +711,38 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let input = folder.path().join("image.webp");
         fs::write(&input, b"input").unwrap();
-        let first = save_image(&input, None, OutputFormat::Webp, b"one").unwrap();
-        let second = save_image(&input, None, OutputFormat::Webp, b"two").unwrap();
+        let first = save_image(
+            &input,
+            None,
+            OutputFormat::Webp,
+            b"one",
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        let second = save_image(
+            &input,
+            None,
+            OutputFormat::Webp,
+            b"two",
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(fs::read(input).unwrap(), b"input");
         assert_eq!(first.file_name().unwrap(), "image-1.webp");
         assert_eq!(fs::read(first).unwrap(), b"one");
         assert_eq!(second.file_name().unwrap(), "image-2.webp");
         assert_eq!(fs::read(&second).unwrap(), b"two");
-        let jxl = save_image(&second, None, OutputFormat::JpegXl, b"three").unwrap();
+        let jxl = save_image(
+            &second,
+            None,
+            OutputFormat::JpegXl,
+            b"three",
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(jxl.file_name().unwrap(), "image-2.jxl");
     }
 
@@ -643,7 +753,7 @@ mod tests {
         fs::create_dir(&dest).unwrap();
         fs::write(dest.join("result.webp"), []).unwrap();
         fs::write(d.path().join("source.png"), []).unwrap();
-        let scan = scan_inputs(vec![d.path().to_owned()]);
+        let scan = scan_inputs(ScanRequest::Add(vec![d.path().to_owned()]));
         let images = scan
             .files
             .iter()

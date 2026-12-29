@@ -42,7 +42,8 @@ impl Logo {
         let pixels = ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
         let mut visible = egui::Rect::NOTHING;
         for (index, pixel) in pixels.pixels().iter().enumerate() {
-            if pixel.a() > 0 {
+            // Align to the solid icon, ignoring the faint shadow around it.
+            if pixel.a() >= 128 {
                 visible = visible.union(egui::Rect::from_min_size(
                     egui::pos2((index % size[0]) as f32, (index / size[0]) as f32),
                     egui::Vec2::splat(1.0),
@@ -55,8 +56,10 @@ impl Logo {
         } else {
             egui::vec2(0.0, LOGO_SIZE.y * 0.5)
         };
+        // Keep the fine outline continuous as the dialog scales.
+        let sampling = TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
         Self {
-            texture: context.load_texture("tenka_logo", pixels, TextureOptions::LINEAR),
+            texture: context.load_texture("tenka_logo", pixels, sampling),
             anchor,
         }
     }
@@ -89,6 +92,7 @@ impl LogoTaps {
 #[derive(Default)]
 pub struct About {
     open: bool,
+    dialog: crate::dialog::Dialog<bool>,
     window_settings_open: bool,
     logo_taps: LogoTaps,
     logo: Option<Logo>,
@@ -98,7 +102,12 @@ pub struct About {
 }
 
 impl About {
+    pub fn is_open(&self) -> bool {
+        self.open || self.window_settings_open
+    }
+
     pub fn open(&mut self) {
+        self.dialog = Default::default();
         self.open = true;
     }
 
@@ -121,133 +130,181 @@ impl About {
             return;
         }
         if self.window_settings_open {
-            if window.show(context, catalog) {
+            let closed = self.dialog.show(
+                context,
+                egui::Id::unique("tenka_window_settings"),
+                false,
+                |ui| {
+                    window.show(ui, catalog);
+                    None
+                },
+            );
+            if closed.is_some() {
                 self.window_settings_open = false;
-                context.request_repaint();
             }
             return;
         }
-
         let logo = self.logo.get_or_insert_with(|| Logo::load(context));
         let checking = self.request.is_some();
         let layout = self.table_layout;
-        let response = egui::Modal::new(egui::Id::unique("about_tenka")).show(context, |ui| {
-            ui.set_width(688.0);
-            ui.visuals_mut().hyperlink_color = if ui.visuals().dark_mode {
-                CONVERT_ACCENT
-            } else {
-                egui::Color32::from_rgb(162, 74, 0)
-            };
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::close(ui, catalog.text(142)).clicked() {
-                        ui.close_kind(egui::UiKind::Modal);
-                    }
-                });
-            });
-            ui.add_space(12.0);
-            let area = ui.available_rect_before_wrap();
-            let inset = if layout.width > 0.0 {
-                ((area.width() - layout.width) * 0.5).max(0.0)
-            } else {
-                0.0
-            };
-            let table_left = area.left() + inset;
-            let column_stride = MIN_COLUMN_WIDTH + COLUMN_SPACING;
-            let upstream = if layout.upstream > 0.0 {
-                layout.upstream
-            } else {
-                column_stride
-            };
-            let details = if layout.details > 0.0 {
-                layout.details
-            } else {
-                2.0 * column_stride
-            };
-            let title_left = table_left + upstream;
-            let mut title_font = egui::TextStyle::Heading.resolve(ui.style());
-            title_font.size *= if crate::STABLE { 2.0 } else { 1.45 };
-            let title = ui.painter().layout_no_wrap(
-                crate::app_title(window.uppercase_title()).into(),
-                title_font,
-                ui.visuals().text_color(),
-            );
-            let spacing = ui.spacing().item_spacing;
-            let project_left = table_left + details;
-            let row_height = ui.text_style_height(&egui::TextStyle::Body);
-            let line_height = ui.spacing().interact_size.y.max(row_height) + spacing.y;
-            let project_top = area.top() + (logo.anchor.y - 1.5 * row_height - spacing.y).max(0.0);
-            let project_area =
-                egui::Rect::from_min_max(egui::pos2(project_left, project_top), area.max);
-            let (check_for_updates, license_y, table_top) = ui
-                .scope_builder(egui::UiBuilder::new().max_rect(project_area), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(catalog.text(154));
-                        ui.hyperlink_to("GitHub", REPOSITORY);
-                    });
-                    let license = ui.horizontal(|ui| {
-                        ui.label(catalog.text(155));
-                        ui.hyperlink_to(env!("CARGO_PKG_LICENSE"), LICENSE);
-                    });
-                    let check = ui.horizontal_wrapped(|ui| {
-                        ui.label(catalog.text(156));
-                        ui.label(crate::app_version());
-                        if !crate::STABLE {
-                            ui.hyperlink_to(
-                                catalog.text(246),
-                                concat!(env!("CARGO_PKG_REPOSITORY"), "/releases"),
-                            );
-                            return false;
+        let result = self
+            .dialog
+            .show(context, egui::Id::unique("about_tenka"), true, |ui| {
+                crate::dialog::set_width(ui, 688.0);
+                ui.visuals_mut().hyperlink_color = if ui.visuals().dark_mode {
+                    CONVERT_ACCENT
+                } else {
+                    egui::Color32::from_rgb(162, 74, 0)
+                };
+                let compact =
+                    ui.available_width() < 688.0 || context.content_rect().height() < 660.0;
+                let logo_clicked = ui
+                    .horizontal(|ui| {
+                        let mut clicked = false;
+                        if compact {
+                            clicked = ui
+                                .add(
+                                    egui::Image::new(&logo.texture)
+                                        .fit_to_exact_size(egui::Vec2::splat(42.0))
+                                        .sense(egui::Sense::click()),
+                                )
+                                .clicked();
+                            ui.heading(crate::app_title(window.uppercase_title()));
                         }
-                        ui.add_enabled(!checking, egui::Button::new(catalog.text(157)))
-                            .clicked()
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icons::close(ui, catalog.text(142)).clicked() {
+                                ui.close_kind(egui::UiKind::Modal);
+                            }
+                        });
+                        clicked
+                    })
+                    .inner;
+                ui.add_space(12.0);
+                if compact {
+                    let check = crate::dialog::body(ui, |ui| {
+                        let (check, _) = project_info(ui, catalog, checking);
+                        show_update_status(ui, catalog, checking, self.status.as_ref());
+                        for component in components() {
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(component.name);
+                                ui.hyperlink_to(component.upstream, component.url);
+                            });
+                            ui.label(catalog.translate(component.details));
+                        }
+                        check
                     });
-                    let table_top = ui.next_widget_position().y + 2.0 * line_height;
-                    show_update_status(ui, catalog, checking, self.status.as_ref());
-                    (check.inner, license.response.rect.center().y, table_top)
-                })
-                .inner;
-            let title_rect = egui::Rect::from_min_size(
-                egui::pos2(title_left, license_y - title.size().y * 0.5),
-                title.size(),
-            );
-            ui.put(title_rect, egui::Label::new(title));
-            let logo_rect = egui::Rect::from_min_size(
-                egui::pos2(table_left, license_y) - logo.anchor,
-                LOGO_SIZE,
-            );
-            let logo_clicked = ui
-                .put(
-                    logo_rect,
-                    egui::Image::new(&logo.texture)
-                        .fit_to_exact_size(LOGO_SIZE)
-                        .sense(egui::Sense::click()),
-                )
-                .clicked();
-            ui.add_space((table_top - ui.next_widget_position().y).max(0.0));
-            let measured = show_components(ui, catalog, inset);
-            ui.add_space(line_height);
-            (check_for_updates, logo_clicked, measured)
-        });
-        let (check_for_updates, logo_clicked, measured) = response.inner;
-        if (layout.width - measured.width).abs() > 0.5
-            || (layout.upstream - measured.upstream).abs() > 0.5
-            || (layout.details - measured.details).abs() > 0.5
-        {
-            self.table_layout = measured;
-            context.request_repaint();
-        }
-        if check_for_updates {
-            self.request = Some(updates::start(context));
-        }
-        if response.should_close() {
-            self.open = false;
+                    if check {
+                        self.request = Some(updates::start(context));
+                    }
+                    return (logo_clicked && self.logo_taps.push(Instant::now())).then_some(true);
+                }
+                let area = ui.available_rect_before_wrap();
+                let inset = if layout.width > 0.0 {
+                    ((area.width() - layout.width) * 0.5).max(0.0)
+                } else {
+                    0.0
+                };
+                let table_left = area.left() + inset;
+                let column_stride = MIN_COLUMN_WIDTH + COLUMN_SPACING;
+                let upstream = if layout.upstream > 0.0 {
+                    layout.upstream
+                } else {
+                    column_stride
+                };
+                let details = if layout.details > 0.0 {
+                    layout.details
+                } else {
+                    2.0 * column_stride
+                };
+                let title_left = table_left + upstream;
+                let mut title_font = egui::TextStyle::Heading.resolve(ui.style());
+                title_font.size *= if crate::STABLE { 2.0 } else { 1.45 };
+                let title = ui.painter().layout_no_wrap(
+                    crate::app_title(window.uppercase_title()).into(),
+                    title_font,
+                    ui.visuals().text_color(),
+                );
+                let spacing = ui.spacing().item_spacing;
+                let project_left = table_left + details;
+                let row_height = ui.text_style_height(&egui::TextStyle::Body);
+                let line_height = ui.spacing().interact_size.y.max(row_height) + spacing.y;
+                let project_top =
+                    area.top() + (logo.anchor.y - 1.5 * row_height - spacing.y).max(0.0);
+                let project_area =
+                    egui::Rect::from_min_max(egui::pos2(project_left, project_top), area.max);
+                let (check_for_updates, license_y, table_top) = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(project_area), |ui| {
+                        let (check, license_y) = project_info(ui, catalog, checking);
+                        let table_top = ui.next_widget_position().y + 2.0 * line_height;
+                        show_update_status(ui, catalog, checking, self.status.as_ref());
+                        (check, license_y, table_top)
+                    })
+                    .inner;
+                let title_rect = egui::Rect::from_min_size(
+                    egui::pos2(title_left, license_y - title.size().y * 0.5),
+                    title.size(),
+                );
+                ui.put(title_rect, egui::Label::new(title));
+                let logo_rect = egui::Rect::from_min_size(
+                    egui::pos2(table_left, license_y) - logo.anchor,
+                    LOGO_SIZE,
+                );
+                let logo_clicked = ui
+                    .put(
+                        logo_rect,
+                        egui::Image::new(&logo.texture)
+                            .fit_to_exact_size(LOGO_SIZE)
+                            .sense(egui::Sense::click()),
+                    )
+                    .clicked();
+                ui.add_space((table_top - ui.next_widget_position().y).max(0.0));
+                let measured = show_components(ui, catalog, inset);
+                ui.add_space(spacing.y);
+                if (layout.width - measured.width).abs() > 0.5
+                    || (layout.upstream - measured.upstream).abs() > 0.5
+                    || (layout.details - measured.details).abs() > 0.5
+                {
+                    self.table_layout = measured;
+                    context.request_discard("measure About table");
+                    context.request_repaint();
+                }
+                if check_for_updates {
+                    self.request = Some(updates::start(context));
+                }
+                (logo_clicked && self.logo_taps.push(Instant::now())).then_some(true)
+            });
+        if let Some(settings) = result {
+            self.open = settings;
+            self.window_settings_open = settings;
             self.logo_taps = LogoTaps::default();
-        } else if logo_clicked && self.logo_taps.push(Instant::now()) {
-            self.window_settings_open = true;
-            context.request_repaint();
         }
     }
+}
+
+fn project_info(ui: &mut Ui, catalog: &Catalog, checking: bool) -> (bool, f32) {
+    ui.horizontal(|ui| {
+        ui.label(catalog.text(154));
+        ui.hyperlink_to("GitHub", REPOSITORY);
+    });
+    let license = ui.horizontal(|ui| {
+        ui.label(catalog.text(155));
+        ui.hyperlink_to(env!("CARGO_PKG_LICENSE"), LICENSE);
+    });
+    let check = ui.horizontal_wrapped(|ui| {
+        ui.label(catalog.text(156));
+        ui.label(crate::app_version());
+        if !crate::STABLE {
+            ui.hyperlink_to(
+                catalog.text(246),
+                concat!(env!("CARGO_PKG_REPOSITORY"), "/releases"),
+            );
+            return false;
+        }
+        ui.add_enabled(!checking, egui::Button::new(catalog.text(157)))
+            .clicked()
+    });
+    (check.inner, license.response.rect.center().y)
 }
 
 fn show_update_status(
@@ -333,9 +390,9 @@ fn show_components(ui: &mut Ui, catalog: &Catalog, inset: f32) -> TableLayout {
             .spacing(egui::vec2(COLUMN_SPACING, ROW_SPACING))
             .show(ui, |ui| {
                 let top = ui.cursor().top();
-                let first = ui.strong(catalog.text(166));
-                let upstream = ui.strong(catalog.text(167));
-                let details = ui.strong(catalog.text(168));
+                let first = ui.label(crate::theme::text(catalog.text(166), 13.0, 620.0));
+                let upstream = ui.label(crate::theme::text(catalog.text(167), 13.0, 620.0));
+                let details = ui.label(crate::theme::text(catalog.text(168), 13.0, 620.0));
                 ui.end_row();
                 for component in components() {
                     row_dividers.push(ui.cursor().top());
@@ -357,7 +414,7 @@ fn show_components(ui: &mut Ui, catalog: &Catalog, inset: f32) -> TableLayout {
     let border = egui::Rect::from_x_y_ranges(body.x_range().expand(COLUMN_SPACING * 0.5), rows);
     let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
     ui.painter()
-        .rect_stroke(border, 0.0, stroke, egui::StrokeKind::Inside);
+        .rect_stroke(border, 8, stroke, egui::StrokeKind::Inside);
     for column in [upstream, details] {
         ui.painter()
             .vline(border.left() + column, border.y_range(), stroke);
@@ -391,8 +448,39 @@ mod tests {
     }
 
     #[test]
+    fn zoomed_about_and_settings_keep_their_frames_inside_the_window() {
+        let context = Context::default();
+        crate::theme::install_fonts(&context);
+        context.all_styles_mut(|style| style.animation_time = 0.0);
+        let screen =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, crate::window_size::MIN_SIZE / 1.5);
+        let catalog = Catalog::new("ru");
+        let mut window = WindowSize::new();
+        let mut about = About::default();
+        about.open();
+        for (settings, id) in [(false, "about_tenka"), (true, "tenka_window_settings")] {
+            about.window_settings_open = settings;
+            for _ in 0..4 {
+                crate::tests::render_ui(
+                    &context,
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| about.show(ui.ctx(), &catalog, &mut window),
+                );
+            }
+            let rect = egui::AreaState::load(&context, egui::Id::unique(id))
+                .unwrap()
+                .rect();
+            assert!(screen.contains_rect(rect), "{id}: {rect:?} in {screen:?}");
+        }
+    }
+
+    #[test]
     fn the_about_header_aligns_with_the_table_and_leaves_room_for_status() {
         let context = Context::default();
+        context.all_styles_mut(|style| style.animation_time = 0.0);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, crate::MAIN_WINDOW_SIZE);
         let catalog = Catalog::new("en");
         let mut window = WindowSize::new();

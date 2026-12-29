@@ -133,9 +133,50 @@ pub fn convert_file(
     cancelled: &AtomicBool,
 ) -> Result<FileConversion, FileError> {
     convert_file_to(source, options, mode, source_policy, cancelled, || {
-        fs::create_dir_all(destination).map_err(FileError::Destination)?;
+        prepare_root(destination, source_policy).map_err(FileError::Destination)?;
         Ok(destination.to_owned())
     })
+}
+
+// Sync the parent of each new directory entry before allowing source deletion.
+fn prepare_root(destination: &Path, policy: SourcePolicy) -> io::Result<()> {
+    #[cfg(unix)]
+    if policy == SourcePolicy::DeleteAfterSave {
+        let path = std::path::absolute(destination)?;
+        return create_durable(&path, |parent| File::open(parent)?.sync_all());
+    }
+    fs::create_dir_all(destination)
+}
+
+#[cfg(unix)]
+fn create_durable(path: &Path, mut sync: impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
+    let mut missing = Vec::new();
+    for dir in path.ancestors() {
+        if dir.try_exists()? {
+            break;
+        }
+        missing.push(dir);
+    }
+    for dir in missing.into_iter().rev() {
+        let created = match fs::create_dir(dir) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => false,
+            Err(error) => return Err(error),
+        };
+        if let Some(parent) = dir.parent()
+            && let Err(error) = sync(parent)
+        {
+            // Do not let a retry mistake our uncommitted directory for an existing one.
+            if created {
+                let _ = fs::remove_dir(dir);
+            }
+            return Err(error);
+        }
+    }
+    if !path.is_dir() {
+        return Err(io::Error::from(io::ErrorKind::NotADirectory));
+    }
+    Ok(())
 }
 
 fn convert_file_to(
@@ -169,7 +210,9 @@ fn convert_file_to(
             output.setting.format(),
             &output.bytes,
             delete,
-        )?;
+            || cancelled.load(Ordering::Relaxed),
+        )?
+        .ok_or(crate::Error::Cancelled)?;
         let source_status = match original {
             None => SourceStatus::Kept,
             Some(_) if cancelled.load(Ordering::Relaxed) => SourceStatus::KeptAfterCancellation,
@@ -226,7 +269,21 @@ pub fn save_output_bytes(
     format: OutputFormat,
     bytes: &[u8],
 ) -> Result<PathBuf, SaveError> {
-    save_bytes(source, folder, format, bytes, false)
+    save_bytes(source, folder, format, bytes, false, || false)
+        .map(|path| path.expect("unconditional save"))
+}
+
+/// Returns None if interrupted before the output received its final name.
+pub fn save_output_bytes_cancellable(
+    source: &Path,
+    folder: &Path,
+    format: OutputFormat,
+    bytes: &[u8],
+    cancelled: &AtomicBool,
+) -> Result<Option<PathBuf>, SaveError> {
+    save_bytes(source, folder, format, bytes, false, || {
+        cancelled.load(Ordering::Relaxed)
+    })
 }
 
 fn save_bytes(
@@ -235,10 +292,16 @@ fn save_bytes(
     format: OutputFormat,
     bytes: &[u8],
     sync: bool,
-) -> Result<PathBuf, SaveError> {
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<PathBuf>, SaveError> {
     let stem = source.file_stem().ok_or(SaveError::MissingFileStem)?;
     let mut temp = NamedTempFile::new_in(folder).map_err(SaveError::Create)?;
-    temp.write_all(bytes).map_err(SaveError::Write)?;
+    for chunk in bytes.chunks(1024 * 1024) {
+        if cancelled() {
+            return Ok(None);
+        }
+        temp.write_all(chunk).map_err(SaveError::Write)?;
+    }
     if sync {
         temp.as_file().sync_all().map_err(SaveError::Write)?;
     }
@@ -261,8 +324,11 @@ fn save_bytes(
             name = OsString::from_vec(short);
         }
         let path = folder.join(name);
+        if cancelled() {
+            return Ok(None);
+        }
         match temp.persist_noclobber(&path) {
-            Ok(_) => return Ok(path),
+            Ok(_) => return Ok(Some(path)),
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => temp = error.file,
             Err(error) => return Err(SaveError::Publish(error.error)),
         }
@@ -385,6 +451,45 @@ fn source_matches(original: &Metadata, current: &Metadata) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cancellation_after_writing_discards_unpublished_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        let result = save_bytes(
+            Path::new("source.png"),
+            path,
+            OutputFormat::Webp,
+            b"data",
+            true,
+            || {
+                // Cancel once the temporary file contains the entire payload.
+                fs::read_dir(path)
+                    .unwrap()
+                    .any(|entry| entry.unwrap().metadata().unwrap().len() == 4)
+            },
+        )
+        .unwrap();
+        assert!(result.is_none());
+        assert_eq!(fs::read_dir(path).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_directory_entries_sync_up_to_the_existing_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut synced = Vec::new();
+        create_durable(&root.join("a/b/c"), |dir| {
+            synced.push(dir.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(synced, [root.to_owned(), root.join("a"), root.join("a/b")]);
+        assert!(
+            create_durable(&root.join("new"), |_| Err(io::Error::other("sync failed"))).is_err()
+        );
+    }
+
     use super::*;
 
     #[test]
