@@ -323,7 +323,7 @@ impl Comparison {
 
     fn header(&mut self, ui: &mut Ui, area: Rect, edge: f32) {
         let p = Palette::new(ui);
-        let mut bar = chrome::title_bar(ui, area, &self.catalog, None);
+        let mut bar = chrome::title_bar(ui, area, &self.catalog);
         let y = bar.center().y;
         if !self.images.is_empty() && bar.width() >= 90.0 {
             ui.painter().vline(

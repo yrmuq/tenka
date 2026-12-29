@@ -45,14 +45,6 @@ impl Settings {
     }
 }
 
-// A window manager can acknowledge a maximize request asynchronously or ignore it.
-enum SizeLock {
-    Normal,
-    Unlocking { frame: u64 },
-    Maximizing { deadline: f64 },
-    Maximized,
-}
-
 pub struct WindowSize {
     settings: Settings,
     uppercase_title: bool,
@@ -60,7 +52,6 @@ pub struct WindowSize {
     last_inner_size: Option<egui::Vec2>,
     resize_pending: bool,
     starting: bool,
-    lock: SizeLock,
 }
 
 impl WindowSize {
@@ -72,7 +63,6 @@ impl WindowSize {
             last_inner_size: None,
             resize_pending: false,
             starting: true,
-            lock: SizeLock::Normal,
         }
     }
 
@@ -155,37 +145,7 @@ impl WindowSize {
             self.settings.clamp_size();
         }
 
-        self.lock = SizeLock::Normal;
-        self.set_constraints(context, self.settings.resizable);
         self.resize_pending = true;
-    }
-
-    fn set_constraints(&self, context: &Context, resizable: bool) {
-        let size = self.settings.size();
-        let minimum = if resizable { MIN_SIZE } else { size };
-        let maximum = if resizable {
-            egui::Vec2::INFINITY
-        } else {
-            size
-        };
-        context.send_viewport_cmd(ViewportCommand::Resizable(resizable));
-        context.send_viewport_cmd(ViewportCommand::MinInnerSize(minimum));
-        context.send_viewport_cmd(ViewportCommand::MaxInnerSize(maximum));
-        context.send_viewport_cmd(ViewportCommand::EnableButtons {
-            close: true,
-            minimized: true,
-            maximize: resizable,
-        });
-    }
-
-    pub(crate) fn maximize_locked(&mut self, context: &Context) {
-        if matches!(self.lock, SizeLock::Normal) {
-            self.set_constraints(context, true);
-            self.lock = SizeLock::Unlocking {
-                frame: context.cumulative_frame_nr(),
-            };
-            context.request_repaint();
-        }
     }
 
     pub fn update(&mut self, context: &Context) {
@@ -202,41 +162,13 @@ impl WindowSize {
                 viewport.maximized == Some(true),
                 // Wayland supplies the surface size but no global window position.
                 viewport.inner_rect.map(|rect| rect.size()).or_else(|| {
-                    (self.settings.resizable && viewport.minimized != Some(true))
-                        .then(|| input.viewport_rect().size())
+                    (viewport.minimized != Some(true)).then(|| input.viewport_rect().size())
                 }),
             )
         });
-        match self.lock {
-            SizeLock::Normal => {}
-            _ if maximized => {
-                self.lock = SizeLock::Maximized;
-                return;
-            }
-            SizeLock::Unlocking { frame } => {
-                // Wayland commits the relaxed size limits when the next frame is presented.
-                if context.cumulative_frame_nr() != frame {
-                    const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-                    context.send_viewport_cmd(ViewportCommand::Maximized(true));
-                    self.lock = SizeLock::Maximizing {
-                        deadline: context.input(|input| input.time) + WAIT.as_secs_f64(),
-                    };
-                    context.request_repaint_after(WAIT);
-                }
-                return;
-            }
-            SizeLock::Maximizing { deadline } => {
-                let remaining = deadline - context.input(|input| input.time);
-                if remaining > 0.0 {
-                    context.request_repaint_after_secs(remaining as f32);
-                    return;
-                }
-                self.apply(context);
-            }
-            SizeLock::Maximized => self.apply(context),
-        }
         if fullscreen || maximized {
-            if self.resize_pending || !self.settings.resizable {
+            self.last_inner_size = None;
+            if self.resize_pending || (fullscreen && !self.settings.resizable) {
                 let command = if fullscreen {
                     ViewportCommand::Fullscreen(false)
                 } else {
@@ -249,10 +181,12 @@ impl WindowSize {
 
         let previous_size = self.last_inner_size;
         self.last_inner_size = inner_size;
+        // Fixed native limits also disable maximize in KWin. Lock normal geometry and edge drags in Tenka.
         if self.resize_pending || !self.settings.resizable {
             let size = self.settings.size();
             if self.resize_pending
-                || inner_size.is_some_and(|actual| (actual - size).abs().max_elem() > 1.0)
+                || (previous_size != inner_size
+                    && inner_size.is_some_and(|actual| (actual - size).abs().max_elem() > 1.0))
             {
                 context.send_viewport_cmd(ViewportCommand::InnerSize(size));
             }

@@ -136,12 +136,7 @@ fn start_window_drag(ui: &Ui, command: ViewportCommand) {
 }
 
 /// Register the background before placing toolbar controls so they own their clicks.
-pub(crate) fn title_bar(
-    ui: &mut Ui,
-    area: Rect,
-    catalog: &Catalog,
-    window: Option<&mut WindowSize>,
-) -> Rect {
+pub(crate) fn title_bar(ui: &mut Ui, area: Rect, catalog: &Catalog) -> Rect {
     let id = ui.scope_id().with("title_bar");
     let title = ui.interact(area, id, Sense::CLICK);
     let (pressed, dragging, maximized) = ui.input(|input| {
@@ -170,15 +165,8 @@ pub(crate) fn title_bar(
         Control::Maximize
     };
     if button(ui, at(66.0), toggle, catalog) || title.double_clicked() {
-        if !maximized
-            && let Some(window) = window
-            && !window.resizable()
-        {
-            window.maximize_locked(ui.ctx());
-        } else {
-            ui.ctx()
-                .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
-        }
+        ui.ctx()
+            .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
     }
     if button(ui, at(31.0), Control::Close, catalog) {
         ui.ctx().send_viewport_cmd(ViewportCommand::Close);
@@ -237,7 +225,7 @@ mod tests {
         tests::{click, render_ui},
         window_size::DEFAULT_SIZE,
     };
-    use eframe::egui::{Context, Event, RawInput, Vec2, ViewportId};
+    use eframe::egui::{Context, Event, RawInput, ViewportId};
 
     #[test]
     fn both_windows_match_dialog_borders_and_drop_them_while_filling_the_screen() {
@@ -305,7 +293,7 @@ mod tests {
             if let Some(size) = window.as_deref_mut() {
                 size.update(ui.ctx());
             }
-            title_bar(ui, area.with_max_y(66.0), &catalog, window.as_deref_mut());
+            title_bar(ui, area.with_max_y(66.0), &catalog);
             window_edges(ui, area, window.as_deref());
         });
         output.viewport_output[&ViewportId::ROOT].commands.clone()
@@ -365,7 +353,7 @@ mod tests {
                 ..Default::default()
             };
             render_ui(&context, input, |ui| {
-                title_bar(ui, area.with_max_y(66.0), &catalog, None);
+                title_bar(ui, area.with_max_y(66.0), &catalog);
                 window_edges(ui, area, None);
             })
         };
@@ -389,45 +377,77 @@ mod tests {
     }
 
     #[test]
-    fn one_gesture_maximizes_after_the_size_lock_is_released() {
+    fn both_windows_maximize_immediately_and_accept_a_retry_if_ignored() {
         let toggle = || click(pos2(1014., 33.));
         let title = || click(pos2(400., 33.));
         let maximize = ViewportCommand::Maximized(true);
-        for double_click in [false, true] {
-            let context = Context::default();
-            let mut size = WindowSize::new();
-            let mut draw =
-                |maximized, events| frame(&context, Some(&mut size), 1.0, maximized, events);
-            draw(false, vec![]);
-            draw(false, vec![]);
-            let unlock = if double_click {
-                assert!(!draw(false, title()).contains(&ViewportCommand::Resizable(true)));
-                draw(false, title())
-            } else {
-                draw(false, toggle())
-            };
-            assert!(unlock.contains(&ViewportCommand::Resizable(true)));
-            assert!(unlock.contains(&ViewportCommand::MaxInnerSize(Vec2::INFINITY)));
-            assert!(!unlock.contains(&maximize));
-            assert!(draw(false, vec![]).contains(&maximize));
-            assert!(!draw(false, vec![]).contains(&maximize));
-            assert!(!draw(true, vec![]).contains(&ViewportCommand::Maximized(false)));
-            assert!(draw(true, toggle()).contains(&ViewportCommand::Maximized(false)));
-            let restored = draw(false, vec![]);
-            assert!(restored.contains(&ViewportCommand::Resizable(false)));
-            assert!(restored.contains(&ViewportCommand::InnerSize(DEFAULT_SIZE)));
-            assert!(draw(false, toggle()).contains(&ViewportCommand::Resizable(true)));
-            assert!(draw(false, vec![]).contains(&maximize));
-            assert!(!size.resizable());
+        for main in [true, false] {
+            for double_click in [false, true] {
+                let context = Context::default();
+                let mut size = main.then(WindowSize::new);
+                let mut draw = |maximized, events| {
+                    let commands = frame(&context, size.as_mut(), 1.0, maximized, events);
+                    assert!(!commands.iter().any(|cmd| matches!(
+                        cmd,
+                        ViewportCommand::Resizable(false)
+                            | ViewportCommand::MaxInnerSize(_)
+                            | ViewportCommand::EnableButtons {
+                                maximize: false,
+                                ..
+                            }
+                    )));
+                    commands
+                };
+                draw(false, vec![]);
+                draw(false, vec![]);
+                let request = if double_click {
+                    assert!(!draw(false, title()).contains(&maximize));
+                    draw(false, title())
+                } else {
+                    draw(false, toggle())
+                };
+                assert!(request.contains(&maximize));
+                assert!(!draw(false, vec![]).contains(&maximize));
+                assert!(draw(false, toggle()).contains(&maximize));
+                assert!(!draw(true, vec![]).contains(&ViewportCommand::Maximized(false)));
+                assert!(draw(true, toggle()).contains(&ViewportCommand::Maximized(false)));
+                draw(false, vec![]);
+                assert!(draw(false, toggle()).contains(&maximize));
+            }
         }
     }
 
     #[test]
-    fn comparison_maximizes_immediately_without_changing_size_limits() {
+    fn locked_main_window_rejects_edge_drags_and_restores_its_size_after_maximizing() {
         let context = Context::default();
-        frame(&context, None, 1.0, false, vec![]);
-        let commands = frame(&context, None, 1.0, false, click(pos2(1014., 33.)));
-        assert!(commands.contains(&ViewportCommand::Maximized(true)));
-        assert!(!commands.contains(&ViewportCommand::Resizable(true)));
+        let mut size = WindowSize::new();
+        let mut draw = |events| frame(&context, Some(&mut size), 1.0, false, events);
+        draw(vec![]);
+        draw(vec![]);
+        let mut press = click(pos2(4., 300.));
+        press.pop();
+        assert!(!draw(press).contains(&ViewportCommand::BeginResize(ResizeDirection::West)));
+        draw(vec![Event::PointerGone]);
+
+        // Wayland reports a surface size without supplying a global window rectangle.
+        let mut resize = |maximized, width| {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 900.))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .maximized = Some(maximized);
+            let output = render_ui(&context, input, |ui| size.update(ui.ctx()));
+            output.viewport_output[&ViewportId::ROOT].commands.clone()
+        };
+        let restore = ViewportCommand::InnerSize(DEFAULT_SIZE);
+        assert!(!resize(true, 1600.).contains(&restore));
+        assert!(resize(false, 1200.).contains(&restore));
+        assert!(!resize(false, 1200.).contains(&restore));
+        assert!(resize(false, 1300.).contains(&restore));
+        assert!(!size.resizable());
     }
 }

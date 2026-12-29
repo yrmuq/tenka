@@ -17,7 +17,7 @@
 - `crates/tenka-gui/src/cli.rs` runs headless file and folder conversions and writes JSON progress and reports.
 - `crates/tenka-gui/src/dialog.rs` animates opening and closing, keeps input inside the dialog through dismissal, and provides shared headers, cards and actions.
 - `crates/tenka-gui/src/about.rs` renders About, reads attribution rows from the README, and opens the hidden window settings from the logo.
-- `crates/tenka-gui/src/window_size.rs` manages the main window’s size lock during maximize and restore, renders the Secret menu and saves size, title and toolbar layout settings.
+- `crates/tenka-gui/src/window_size.rs` preserves the main window’s normal size across maximization, renders the Secret menu and saves size, resize lock, title and toolbar layout settings.
 - `crates/tenka-gui/src/image_info.rs` loads image and filesystem metadata, shows original and result details with expandable EXIF, and opens the previewed file in its default viewer.
 - `crates/tenka-gui/src/updates.rs` checks GitHub for a newer stable release when requested from About in stable builds. Development builds open GitHub Releases from About.
 - `crates/tenka-gui/src/jobs.rs` bridges the desktop interface to the library, scans imported folders, probes queued file sizes and dimensions, and handles file saving and desktop opening requests. Its codec error mapping is shared with `cli.rs` and both use the IDs in `docs/errors.md`.

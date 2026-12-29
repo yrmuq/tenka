@@ -26,7 +26,7 @@
 
 ## Compatibility Workarounds
 
-- Present a frame with relaxed size limits before maximizing a locked window. On Wayland, KWin can reject the request while the previous limits still apply.
+- Enforce the manual resize lock in Tenka. KWin can reject maximization when the window advertises identical minimum and maximum sizes, even while those limits are being lifted.
 - Use window transparency for rounded corners. On X11 without a compositor, clip the window with the Shape extension to avoid black corners. Leave maximized and fullscreen windows rectangular.
 - Clear egui’s drag and pressed button state when handing a window move or resize to the window manager. Some managers consume the release, blocking hover feedback and subsequent drags.
 - Keep the packaged desktop ID and Wayland window IDs identical so the compositor can look up the icon while Winit lacks support for setting a native Wayland window icon.

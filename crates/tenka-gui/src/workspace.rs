@@ -419,7 +419,7 @@ impl Tenka {
     fn header(&mut self, ui: &mut Ui, area: Rect) {
         let p = Palette::new(ui);
         let center_x = area.center().x;
-        let area = crate::chrome::title_bar(ui, area, &self.catalog, Some(&mut self.window_size));
+        let area = crate::chrome::title_bar(ui, area, &self.catalog);
         let y = area.center().y;
         let compact = area.width() < 486.0;
         let button =

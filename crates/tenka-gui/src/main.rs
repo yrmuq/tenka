@@ -1333,10 +1333,11 @@ mod tests {
         let unlock = text_position(&render(Vec::new()), "Unlock window resizing").unwrap();
         let output = render(click(unlock));
         assert!(
-            output.viewport_output[&egui::ViewportId::ROOT]
-                .commands
+            output
+                .platform_output
+                .events
                 .iter()
-                .any(|command| matches!(command, egui::ViewportCommand::Resizable(true)))
+                .any(|event| event.widget_info().selected == Some(true))
         );
 
         let title_toggle = text_position(&render(Vec::new()), "Use uppercase app title").unwrap();
@@ -1349,11 +1350,6 @@ mod tests {
         let reset = text_position(&render(Vec::new()), "Reset").unwrap();
         let output = render(click(reset));
         let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
-        assert!(
-            commands
-                .iter()
-                .any(|command| matches!(command, egui::ViewportCommand::Resizable(false)))
-        );
         assert!(commands.iter().any(|command| matches!(command, egui::ViewportCommand::InnerSize(size) if *size == MAIN_WINDOW_SIZE)));
         assert!(commands.iter().any(
             |command| matches!(command, egui::ViewportCommand::Title(title) if title == app_title(false))
@@ -1378,6 +1374,7 @@ mod tests {
         let about = render(Vec::new());
         assert!(text_position(&about, "Repository").is_some());
         assert!(text_position(&about, app_title(true)).is_some());
+        assert!(!app.window_size.resizable());
     }
 
     #[test]
