@@ -35,6 +35,7 @@ pub(crate) enum Source {
 pub struct ImageInfo {
     dialog: dialog::Dialog<()>,
     source: Source,
+    exif_expanded: bool,
     path: Option<PathBuf>,
     pending: Option<(PathBuf, Receiver<DetailsResult>)>,
     details: Option<DetailsResult>,
@@ -46,6 +47,7 @@ pub struct ImageInfo {
 impl ImageInfo {
     pub fn open(&mut self, path: PathBuf, source: Source) {
         self.source = source;
+        self.exif_expanded = false;
         self.dialog = Default::default();
         self.path = Some(path);
         self.details = None;
@@ -137,36 +139,13 @@ impl ImageInfo {
                                 show_error(ui, catalog, error);
                             }
                             ui.add_space(4.0);
-                            dialog::card(ui).show(ui, |ui| {
-                                let width = ui.available_width();
-                                let standard_width = ui.spacing().interact_size.x;
-                                ui.spacing_mut().interact_size.x = width;
-                                egui::CollapsingHeader::new(theme::text(
-                                    catalog.text(191),
-                                    14.0,
-                                    600.0,
-                                ))
-                                .id_salt(path)
-                                .icon(|ui, open, response| {
-                                    let rot = egui::emath::Rot2::from_angle(
-                                        (open - 1.0) * std::f32::consts::FRAC_PI_2,
-                                    );
-                                    let points = [
-                                        egui::vec2(-4.0, -2.0),
-                                        egui::vec2(0.0, 2.0),
-                                        egui::vec2(4.0, -2.0),
-                                    ];
-                                    let color = ui.style().interact(response).text_color();
-                                    ui.painter().line(
-                                        points.map(|v| response.rect.center() + rot * v).into(),
-                                        egui::Stroke::new(1.5, color),
-                                    );
-                                })
-                                .show_unindented(ui, |ui| {
-                                    ui.spacing_mut().interact_size.x = standard_width;
-                                    show_exif(ui, catalog, details.image.as_ref().ok());
-                                });
-                            });
+                            exif_section(
+                                ui,
+                                catalog,
+                                path,
+                                details.image.as_ref().ok(),
+                                &mut self.exif_expanded,
+                            );
                         }
                         Some(Err(error)) => show_error(ui, catalog, error),
                         None => {
@@ -293,6 +272,52 @@ fn show_properties(
     open_viewer
 }
 
+fn exif_section(
+    ui: &mut Ui,
+    catalog: &Catalog,
+    path: &Path,
+    image: Option<&ImageDetails>,
+    expanded: &mut bool,
+) {
+    dialog::card(ui).show(ui, |ui| {
+        let width = ui.available_width();
+        let standard_width = ui.spacing().interact_size.x;
+        ui.spacing_mut().interact_size.x = width;
+        let exif = egui::CollapsingHeader::new(theme::text(catalog.text(191), 14.0, 600.0))
+            .id_salt(path)
+            .icon(|ui, open, response| {
+                let rot = egui::emath::Rot2::from_angle((open - 1.0) * std::f32::consts::FRAC_PI_2);
+                let points = [
+                    egui::vec2(-4.0, -2.0),
+                    egui::vec2(0.0, 2.0),
+                    egui::vec2(4.0, -2.0),
+                ];
+                let color = ui.style().interact(response).text_color();
+                ui.painter().line(
+                    points.map(|v| response.rect.center() + rot * v).into(),
+                    egui::Stroke::new(1.5, color),
+                );
+            })
+            .show_unindented(ui, |ui| {
+                ui.spacing_mut().interact_size.x = standard_width;
+                show_exif(ui, catalog, image);
+            });
+
+        // Reveal the first rows once the disclosure has its final height.
+        // Leave subsequent wheel scrolling entirely under the user's control.
+        if exif.fully_open()
+            && !*expanded
+            && let Some(body) = &exif.body_response
+        {
+            let first_rows = body
+                .rect
+                .with_max_y(body.rect.bottom().min(body.rect.top() + 96.0));
+            ui.scroll_to_rect(exif.header_response.rect.union(first_rows), None);
+        }
+        *expanded = exif.fully_open();
+    });
+}
+
 fn show_exif(ui: &mut Ui, catalog: &Catalog, image: Option<&ImageDetails>) {
     if let Some(image) = image.filter(|image| !image.exif.is_empty()) {
         ui.add_space(6.0);
@@ -401,29 +426,30 @@ mod tests {
         card.open(path.clone(), Source::Result);
         card.pending = Some((path, receive));
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, crate::window_size::MIN_SIZE);
-        let mut render = || {
+        let mut render = |events| {
             crate::tests::render_ui(
                 &context,
                 egui::RawInput {
                     screen_rect: Some(screen),
+                    events,
                     ..Default::default()
                 },
                 |ui| card.show(ui.ctx(), &catalog),
             )
         };
         for _ in 0..24 {
-            render();
+            render(Vec::new());
         }
-        assert!(crate::tests::text_position(&render(), catalog.text(195)).is_some());
+        assert!(crate::tests::text_position(&render(Vec::new()), catalog.text(195)).is_some());
         send.send(Ok(FileDetails {
             metadata: file.as_file().metadata().unwrap(),
             image: Ok(tenka_core::inspect_image(crate::APP_ICON).unwrap()),
         }))
         .unwrap();
         for _ in 0..3 {
-            render();
+            render(Vec::new());
         }
-        let output = render();
+        let output = render(Vec::new());
         for id in [274, 186, 189, 190, 191] {
             let label = catalog.text(id);
             let pos =
@@ -431,6 +457,18 @@ mod tests {
             assert!(screen.contains(pos), "{label}");
         }
         assert!(crate::tests::text_position(&output, catalog.text(273)).is_none());
+
+        let header = crate::tests::text_position(&output, catalog.text(191)).unwrap();
+        render(crate::tests::click(header));
+        for _ in 0..30 {
+            render(Vec::new());
+        }
+        let open = render(Vec::new());
+        for id in [191, 194] {
+            let text = catalog.text(id);
+            let pos = crate::tests::text_position(&open, text).unwrap_or_else(|| panic!("{text}"));
+            assert!(screen.contains(pos), "{text}");
+        }
     }
 
     #[test]
