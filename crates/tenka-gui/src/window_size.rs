@@ -48,6 +48,7 @@ impl Settings {
 // A window manager can acknowledge a maximize request asynchronously or ignore it.
 enum SizeLock {
     Normal,
+    Unlocking { frame: u64 },
     Maximizing { deadline: f64 },
     Maximized,
 }
@@ -177,14 +178,13 @@ impl WindowSize {
         });
     }
 
-    pub(crate) fn prepare_maximize(&mut self, context: &Context) {
-        if !self.settings.resizable {
-            const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+    pub(crate) fn maximize_locked(&mut self, context: &Context) {
+        if matches!(self.lock, SizeLock::Normal) {
             self.set_constraints(context, true);
-            self.lock = SizeLock::Maximizing {
-                deadline: context.input(|input| input.time) + WAIT.as_secs_f64(),
+            self.lock = SizeLock::Unlocking {
+                frame: context.cumulative_frame_nr(),
             };
-            context.request_repaint_after(WAIT);
+            context.request_repaint();
         }
     }
 
@@ -211,6 +211,18 @@ impl WindowSize {
             SizeLock::Normal => {}
             _ if maximized => {
                 self.lock = SizeLock::Maximized;
+                return;
+            }
+            SizeLock::Unlocking { frame } => {
+                // Wayland commits the relaxed size limits when the next frame is presented.
+                if context.cumulative_frame_nr() != frame {
+                    const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+                    context.send_viewport_cmd(ViewportCommand::Maximized(true));
+                    self.lock = SizeLock::Maximizing {
+                        deadline: context.input(|input| input.time) + WAIT.as_secs_f64(),
+                    };
+                    context.request_repaint_after(WAIT);
+                }
                 return;
             }
             SizeLock::Maximizing { deadline } => {

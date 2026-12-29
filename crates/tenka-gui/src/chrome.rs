@@ -170,11 +170,15 @@ pub(crate) fn title_bar(
         Control::Maximize
     };
     if button(ui, at(66.0), toggle, catalog) || title.double_clicked() {
-        if !maximized && let Some(window) = window {
-            window.prepare_maximize(ui.ctx());
+        if !maximized
+            && let Some(window) = window
+            && !window.resizable()
+        {
+            window.maximize_locked(ui.ctx());
+        } else {
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
         }
-        ui.ctx()
-            .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
     }
     if button(ui, at(31.0), Control::Close, catalog) {
         ui.ctx().send_viewport_cmd(ViewportCommand::Close);
@@ -233,7 +237,7 @@ mod tests {
         tests::{click, render_ui},
         window_size::DEFAULT_SIZE,
     };
-    use eframe::egui::{Context, Event, RawInput, ViewportId};
+    use eframe::egui::{Context, Event, RawInput, Vec2, ViewportId};
 
     #[test]
     fn both_windows_match_dialog_borders_and_drop_them_while_filling_the_screen() {
@@ -385,21 +389,45 @@ mod tests {
     }
 
     #[test]
-    fn maximization_temporarily_releases_the_size_lock() {
-        let context = Context::default();
-        let mut size = WindowSize::new();
-        let mut draw = |maximized, events| frame(&context, Some(&mut size), 1.0, maximized, events);
-        draw(false, vec![]);
-        draw(false, vec![]);
+    fn one_gesture_maximizes_after_the_size_lock_is_released() {
         let toggle = || click(pos2(1014., 33.));
-        let commands = draw(false, toggle());
-        assert!(commands.contains(&ViewportCommand::Resizable(true)));
+        let title = || click(pos2(400., 33.));
+        let maximize = ViewportCommand::Maximized(true);
+        for double_click in [false, true] {
+            let context = Context::default();
+            let mut size = WindowSize::new();
+            let mut draw =
+                |maximized, events| frame(&context, Some(&mut size), 1.0, maximized, events);
+            draw(false, vec![]);
+            draw(false, vec![]);
+            let unlock = if double_click {
+                assert!(!draw(false, title()).contains(&ViewportCommand::Resizable(true)));
+                draw(false, title())
+            } else {
+                draw(false, toggle())
+            };
+            assert!(unlock.contains(&ViewportCommand::Resizable(true)));
+            assert!(unlock.contains(&ViewportCommand::MaxInnerSize(Vec2::INFINITY)));
+            assert!(!unlock.contains(&maximize));
+            assert!(draw(false, vec![]).contains(&maximize));
+            assert!(!draw(false, vec![]).contains(&maximize));
+            assert!(!draw(true, vec![]).contains(&ViewportCommand::Maximized(false)));
+            assert!(draw(true, toggle()).contains(&ViewportCommand::Maximized(false)));
+            let restored = draw(false, vec![]);
+            assert!(restored.contains(&ViewportCommand::Resizable(false)));
+            assert!(restored.contains(&ViewportCommand::InnerSize(DEFAULT_SIZE)));
+            assert!(draw(false, toggle()).contains(&ViewportCommand::Resizable(true)));
+            assert!(draw(false, vec![]).contains(&maximize));
+            assert!(!size.resizable());
+        }
+    }
+
+    #[test]
+    fn comparison_maximizes_immediately_without_changing_size_limits() {
+        let context = Context::default();
+        frame(&context, None, 1.0, false, vec![]);
+        let commands = frame(&context, None, 1.0, false, click(pos2(1014., 33.)));
         assert!(commands.contains(&ViewportCommand::Maximized(true)));
-        assert!(!draw(true, vec![]).contains(&ViewportCommand::Maximized(false)));
-        assert!(draw(true, toggle()).contains(&ViewportCommand::Maximized(false)));
-        let restored = draw(false, vec![]);
-        assert!(restored.contains(&ViewportCommand::Resizable(false)));
-        assert!(restored.contains(&ViewportCommand::InnerSize(DEFAULT_SIZE)));
-        assert!(!size.resizable());
+        assert!(!commands.contains(&ViewportCommand::Resizable(true)));
     }
 }
