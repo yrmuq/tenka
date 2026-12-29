@@ -27,7 +27,7 @@
 ## Compatibility Workarounds
 
 - Use window transparency for rounded corners. On X11 without a compositor, clip the window with the Shape extension to avoid black corners. Leave maximized and fullscreen windows rectangular.
-- Release the egui drag when handing resize gestures to the window manager. Some managers consume the pointer release, blocking the next resize until egui clears its drag state.
+- Clear egui’s drag and pressed button state when handing a window move or resize to the window manager. Some managers consume the release, blocking hover feedback and subsequent drags.
 - Keep the packaged desktop ID and Wayland window IDs identical so the compositor can look up the icon while Winit lacks support for setting a native Wayland window icon.
 - Remove only the current channel’s Wayland AppImage shadow launcher when an installed launcher is present or when running outside AppImage. A stale entry can hide the installed launcher even on X11. Retire this workaround when native window icons work without a launcher.
 - Keep `--window` accepted as a main-window launch flag while shared desktop checks invoke the binary with it.

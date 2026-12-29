@@ -26,21 +26,11 @@ pub(crate) fn corner_radius(context: &eframe::egui::Context) -> u8 {
     }
 }
 
-pub(crate) fn brand(
-    ui: &Ui,
-    area: Rect,
-    logo: &eframe::egui::TextureHandle,
-    title: &str,
-) -> Option<f32> {
-    use eframe::egui::{Image, TextStyle, TextWrapMode, WidgetText};
-    if area.width() < 32.0 {
-        return None;
-    }
+pub(crate) fn brand(ui: &Ui, area: Rect, title: &str) -> Option<f32> {
+    use eframe::egui::{TextStyle, TextWrapMode, WidgetText};
     let y = area.center().y;
-    let mark = Rect::from_center_size(pos2(area.left() + 16.0, y), vec2(32.0, 32.0));
-    Image::new(logo).paint_at(ui, mark);
-    let x = mark.right() + 10.0;
-    let size = if area.width() < 196.0 { 17.0 } else { 23.0 };
+    let x = area.left();
+    let size = if area.width() < 154.0 { 17.0 } else { 23.0 };
     let ink = Palette::new(ui).ink;
     let brand = theme::text(title, size, 740.0)
         .extra_letter_spacing(-1.1)
@@ -138,6 +128,13 @@ fn button(ui: &Ui, center: Pos2, control: Control, catalog: &Catalog) -> bool {
     response.clicked()
 }
 
+fn start_window_drag(ui: &Ui, command: ViewportCommand) {
+    // The window manager can consume the release, leaving egui's button held down.
+    ui.ctx().stop_dragging();
+    ui.input_mut(|input| input.pointer = Default::default());
+    ui.ctx().send_viewport_cmd(command);
+}
+
 /// Register the background before placing toolbar controls so they own their clicks.
 pub(crate) fn title_bar(
     ui: &mut Ui,
@@ -160,7 +157,7 @@ pub(crate) fn title_bar(
         ui.data_mut(|data| data.insert_temp(id, title.is_pointer_button_down_on()));
     }
     if dragging && ui.data_mut(|data| data.remove_temp::<bool>(id)) == Some(true) {
-        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        start_window_drag(ui, ViewportCommand::StartDrag);
     }
 
     let at = |offset| pos2(area.right() - offset, area.center().y);
@@ -212,10 +209,7 @@ pub(crate) fn resize_edges(ui: &mut Ui, area: Rect, window: Option<&WindowSize>)
             .interact(rect, id.with(i), Sense::DRAG)
             .on_hover_and_drag_cursor(cursor);
         if response.drag_started_by(PointerButton::Primary) {
-            // The window manager takes the grab and may consume the button release.
-            ui.ctx().stop_dragging();
-            ui.ctx()
-                .send_viewport_cmd(ViewportCommand::BeginResize(direction));
+            start_window_drag(ui, ViewportCommand::BeginResize(direction));
         }
     }
 }
@@ -294,6 +288,41 @@ mod tests {
                 let moved = draw(vec![Event::PointerMoved(pos2(x + 30., 33.))]);
                 assert_eq!(moved.contains(&ViewportCommand::StartDrag), drags);
                 draw(vec![release]);
+            }
+        }
+    }
+
+    #[test]
+    fn title_controls_hover_after_the_window_manager_takes_the_release() {
+        let context = Context::default();
+        let catalog = Catalog::new("en");
+        let area = Rect::from_min_size(Pos2::ZERO, DEFAULT_SIZE);
+        let draw = |events| {
+            let input = RawInput {
+                screen_rect: Some(area),
+                events,
+                ..Default::default()
+            };
+            render_ui(&context, input, |ui| {
+                title_bar(ui, area.with_max_y(66.0), &catalog, None);
+                resize_edges(ui, area, None);
+            })
+        };
+        draw(vec![]);
+        for start in [pos2(400., 33.), pos2(4., 300.)] {
+            let mut press = click(start);
+            press.pop();
+            draw(press);
+            draw(vec![Event::PointerMoved(start + vec2(30., 0.))]);
+            // The compositor returns the pointer without sending a button release.
+            draw(vec![Event::PointerGone]);
+            for x in [979., 1014., 1049.] {
+                let hovered = draw(vec![Event::PointerMoved(pos2(x, 33.))]);
+                assert_eq!(
+                    hovered.platform_output.cursor_icon,
+                    CursorIcon::PointingHand,
+                    "from {start:?} to {x}"
+                );
             }
         }
     }

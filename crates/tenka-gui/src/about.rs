@@ -119,7 +119,7 @@ impl Logo {
         } else {
             egui::vec2(0.0, LOGO_SIZE.y * 0.5)
         };
-        // Keep the fine outline continuous at title-bar and dialog sizes.
+        // Keep the fine outline continuous as the dialog scales.
         let sampling = TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
         Self {
             texture: context.load_texture("tenka_logo", pixels, sampling),
@@ -165,10 +165,6 @@ pub struct About {
 }
 
 impl About {
-    pub(crate) fn logo(&mut self, context: &Context) -> &TextureHandle {
-        &self.logo.get_or_insert_with(|| Logo::load(context)).texture
-    }
-
     pub fn open(&mut self) {
         self.transition = None;
         self.open = true;

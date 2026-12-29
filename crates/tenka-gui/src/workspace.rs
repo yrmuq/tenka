@@ -390,12 +390,7 @@ impl Tenka {
         let brand = area
             .with_min_x(area.left() + 24.0)
             .with_max_x(compare.left());
-        crate::chrome::brand(
-            ui,
-            brand,
-            self.about.logo(ui.ctx()),
-            app_title(self.window_size.uppercase_title()),
-        );
+        crate::chrome::brand(ui, brand, app_title(self.window_size.uppercase_title()));
         let open = if compact {
             ui.place(compare, |ui: &mut Ui| {
                 icons::compare(ui, self.label(109), true)

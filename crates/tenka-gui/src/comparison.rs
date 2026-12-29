@@ -126,7 +126,6 @@ pub fn run(
 struct Comparison {
     catalog: Catalog,
     uppercase: bool,
-    logo: TextureHandle,
     preferences: Option<Receiver<Preferences>>,
     theme: ThemePreference,
     system_theme: SystemTheme,
@@ -163,7 +162,6 @@ impl Comparison {
         Self {
             catalog,
             uppercase,
-            logo: crate::about::About::default().logo(context).clone(),
             theme,
             preferences: None,
             system_theme: SystemTheme::new(context),
@@ -383,7 +381,6 @@ impl Comparison {
         let Some(right) = chrome::brand(
             ui,
             bar.with_min_x(bar.left() + edge),
-            &self.logo,
             app_title(self.uppercase),
         ) else {
             return;
