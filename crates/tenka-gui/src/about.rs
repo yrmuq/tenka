@@ -105,7 +105,8 @@ impl Logo {
         let pixels = ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
         let mut visible = egui::Rect::NOTHING;
         for (index, pixel) in pixels.pixels().iter().enumerate() {
-            if pixel.a() > 0 {
+            // Align to the solid icon, ignoring the faint shadow around it.
+            if pixel.a() >= 128 {
                 visible = visible.union(egui::Rect::from_min_size(
                     egui::pos2((index % size[0]) as f32, (index / size[0]) as f32),
                     egui::Vec2::splat(1.0),
@@ -118,8 +119,10 @@ impl Logo {
         } else {
             egui::vec2(0.0, LOGO_SIZE.y * 0.5)
         };
+        // Keep the fine outline continuous at title-bar and dialog sizes.
+        let sampling = TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
         Self {
-            texture: context.load_texture("tenka_logo", pixels, TextureOptions::LINEAR),
+            texture: context.load_texture("tenka_logo", pixels, sampling),
             anchor,
         }
     }

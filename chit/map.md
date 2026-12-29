@@ -28,6 +28,7 @@
 - `crates/tenka-gui/src/theme.rs` loads the bundled Golos Text typeface with system fallbacks, styles dialogs and controls and follows system appearance through the Linux settings portal for both windows.
 - `crates/tenka-gui/src/window_icon.rs` provides desktop icon metadata for standalone AppImages on Wayland and cleans up stale shadow launchers when an installed launcher exists.
 - `crates/tenka-gui/src/icons.rs` draws action icons and the empty queue illustration.
+- `assets/io.github.yrmuq.tenka.png` supplies the launcher, window and in-app logos. `assets/logo.webp` is the matching README logo.
 - `crates/tenka-gui/src/file_drop.rs` reads dropped file paths from egui for both windows.
 - `packaging/io.github.yrmuq.tenka.desktop` is the stable template. `packaging/channel.sh` selects the app identity and generates launchers and Flatpak metadata.
 - `packaging/check.sh`, `packaging/collect-notices.py`, `packaging/appimage/`, `packaging/flatpak/`, and `packaging/tests/gear-lever.sh` run workspace checks, build and verify the x86_64 AppImage and Flatpak packages, and test Gear Lever updates. The upgrade probe checks the channel-specific eframe settings file in an isolated data directory.
