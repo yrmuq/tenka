@@ -38,5 +38,5 @@
 
 ## External Compatibility Constraints
 
-- Preserve the stable Flatpak signing key, application ID and Pages remote (`https://yrmuq.github.io/tenka/`) so installed copies can update in place.
+- Preserve the stable Flatpak application ID and Pages remote (`https://yrmuq.github.io/tenka/`). Version 1.0.1 switches signing keys. Older installations must import the new public key once before updating.
 - Keep the development ID independent and persistent so replacing a test bundle preserves only its own settings.

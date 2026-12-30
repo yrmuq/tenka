@@ -23,6 +23,7 @@ inputs:
   - packaging/tests/gear-lever.sh
   - .github/flatpak/io.github.yrmuq.tenka.yml
   - .github/flatpak/io.github.yrmuq.tenka.metainfo.xml
+  - .github/flatpak/signing-key.base64
 commands:
   check: sh packaging/check.sh
   appimage: sh packaging/appimage/build.sh && sh packaging/appimage/check.sh
@@ -37,7 +38,11 @@ desktop:
   manifest: .github/flatpak/io.github.yrmuq.tenka.yml
   remote: tenka
   key: tenka.gpg
-  key_sha256: f2b8167e261d03f911a57fb1bcef148248fbe2a651e3b3664c32cca100b3b53c
+  key_sha256: 618adfb7418494d2ad8e6dddfdec158aa3350a718267f30b690ddd2546716639
+  key_transition:
+    from: v1.0.0
+    to: v1.0.1
+    ref_sha256: 1c89bd55ed9d9ced8e3f2d487ccbaa1b0a197ecb7140e2827702a7a2113f77e5
   url: https://yrmuq.github.io/tenka/
   config: io.github.yrmuq.tenka/app.ron
   settings:
