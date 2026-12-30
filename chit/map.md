@@ -35,6 +35,6 @@
 - `packaging/io.github.yrmuq.tenka.desktop` is the stable template. `packaging/channel.sh` selects the app identity and generates launchers and Flatpak metadata.
 - `packaging/check.sh`, `packaging/collect-notices.py`, `packaging/appimage/`, `packaging/flatpak/`, and `packaging/tests/gear-lever.sh` run workspace checks, build and verify the x86_64 AppImage and Flatpak packages, and test Gear Lever updates. The upgrade probe checks the channel-specific eframe settings file in an isolated data directory.
 - `.github/project.yml` declares Tenka's desktop profile, numbered dev builds, separate dev identity, package commands, Flatpak signing metadata, and version files for shared `yrmuq/.github` workflows.
-- `.github/flatpak/` defines the Flatpak manifest, AppStream metadata, and public signing key.
+- `.github/flatpak/signing-key.base64` pins the public key checked against both the signed repository and the install reference in `packaging/flatpak/upgrade.sh`. The same directory holds the Flatpak manifest and AppStream metadata.
 - `.github/workflows/` calls shared `yrmuq/.github` workflows for PR checks, infrastructure lint, development drafts, releases, recovery, main-to-dev sync, Trivy/SARIF, package verification, and reserved version checks. The manual dev workflow uses `packaging/tests/screenshots.sh` to capture both themes from a verified AppImage.
 - `renovate.json` extends the shared `yrmuq/.github` Renovate preset targeting `main`.

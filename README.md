@@ -104,6 +104,22 @@ Open [`Tenka.flatpakref`](https://github.com/yrmuq/tenka/releases/latest/downloa
 
 `Tenka-x86_64.flatpak` is a standalone bundle for local installation with `flatpak install --bundle Tenka-x86_64.flatpak`. Install the required runtime from Flathub first if it is missing. Use `Tenka.flatpakref` to subscribe to updates.
 
+**Upgrading from 1.0.0 or earlier.** Tenka 1.0.1 changes the Flatpak signing key. Existing installations from the `tenka` remote need a one-time public key import. Your settings stay in place. New installations and AppImage users can skip this step.
+
+For a per-user installation, run the following after 1.0.1 is published. For a system installation, replace both occurrences of `--user` with `--system`.
+
+```sh
+(
+    set -eu
+    key=$(mktemp)
+    trap 'rm -f "$key"' EXIT
+    curl -fsSL https://yrmuq.github.io/tenka/tenka.gpg -o "$key"
+    printf '%s  %s\n' '618adfb7418494d2ad8e6dddfdec158aa3350a718267f30b690ddd2546716639' "$key" | sha256sum --check
+    flatpak remote-modify --user --gpg-import="$key" tenka
+    flatpak update --user io.github.yrmuq.tenka
+)
+```
+
 ### Command-line conversion
 
 ```sh

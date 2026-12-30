@@ -29,5 +29,5 @@ jobs:
       bump: ${{ github.event_name == 'schedule' && 'patch' || inputs.bump }}
       fixes_only: ${{ inputs.fixes_only || false }}
     secrets:
-      FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
+      FLATPAK_GPG_KEY: ${{ secrets.TENKA_FLATPAK_GPG_KEY }}
       RELEASE_PUSH_TOKEN: ${{ secrets.TENKA_RELEASE_TOKEN }}
