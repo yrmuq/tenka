@@ -13,6 +13,7 @@
   <url type="homepage">https://github.com/yrmuq/tenka</url>
   <url type="bugtracker">https://github.com/yrmuq/tenka/issues</url>
   <releases>
+    <release version="1.0.1"/>
     <release version="1.0.0"/>
     <release version="0.9.0" date="2026-12-27"/>
     <release version="0.8.1" date="2026-12-16"/>
